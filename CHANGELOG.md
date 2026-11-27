@@ -140,6 +140,18 @@
 
 ### 修复
 
+- **管理页表格整片空白，提权/降权按钮根本没渲染**：`AdminPanel.vue` 用了
+  `<t-table><t-column ...>`（Element Plus 写法），但 TDesign 表格只认 `columns` 属性，
+  于是表头为空、行高为 0——接口数据拉回来了，界面上看不到任何按钮。
+  - 三张表改成 `:columns="..."` + 字符串插槽名（`#roleCell` / `#opCell` 等）；
+    用户表用户名列 `fixed: 'left'`，角色列紧挨操作列，让 268px 侧栏滚到最右时
+    "用户名 + 角色 + 提权按钮"能同屏。
+  - 实测：点击 bob 的「提权」→ 弹二次确认 → 确定后角色标签变红「管理员」、
+    按钮变「降权」、管理员计数 1→2、顶部出现"已提权为管理员"提示。
+    `npm run build` 通过。
+  - 注意：`KeyPanel.vue`、`WebhookPanel.vue` 仍是同样的 `<t-column>` 写法，
+    也有相同的空白表格问题，本次未改（避免扩大范围），待单独修复。
+
 - **记忆混合检索测试误判成 bm25-only（34 条里 1 条假失败）**：`test-memory-hybrid.cjs`
   为隔离数据库设了 `APP_DATA_DIR`，触发 `paths.js` 的 UNIFIED 布局后，
   `embedding-local` 把模型缓存探测指到临时空目录 → `hasLocalModel()` 误判为 false

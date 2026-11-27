@@ -8,6 +8,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { MessagePlugin } from 'tdesign-vue-next'
+import type { PrimaryTableCol } from 'tdesign-vue-next'
 import { authHeaders, clearAuth, currentUser } from '../api/auth'
 import { currentTenantId } from '../api/tenant'
 
@@ -58,6 +59,35 @@ const tenantLabel = computed(() => currentTenantId() || 'default')
 
 /** 服务端还有一道「不能降最后一个 admin」，前端先算出来把按钮禁掉：少一次注定 400 的往返。 */
 const adminCount = computed(() => users.value.filter(u => u.role === 'admin').length)
+
+/**
+ * TDesign 的表格只认 columns 属性，没有 <t-column> 子组件（那是 Element Plus 的写法）。
+ * 之前写成 <t-column> 时表头和单元格全都不渲染——数据拉回来了，页面却空白。
+ * 自定义单元格用字符串插槽名（cell: 'xxxCell'），在模板里对应 <template #xxxCell>。
+ * 侧栏只有 268px 宽，列宽总和超出后靠 scroll.x 横向滚动，按钮不会被挤没。
+ */
+const userColumns: PrimaryTableCol<AdminUserRow>[] = [
+  { colKey: 'username', title: '用户名', width: 100, fixed: 'left' },
+  { colKey: 'createdAt', title: '注册时间', width: 150, cell: 'createdAtCell' },
+  { colKey: 'runs', title: '轮次', width: 70, align: 'right' },
+  { colKey: 'totalTokens', title: 'token', width: 90, align: 'right' },
+  { colKey: 'disabled', title: '状态', width: 72, cell: 'statusCell' },
+  // 角色挨着操作列：侧栏只有 268px，滚到最右时用户名（固定）+ 角色 + 提权按钮能同屏
+  { colKey: 'role', title: '角色', width: 64, cell: 'roleCell' },
+  { colKey: 'op', title: '操作', width: 100, cell: 'opCell' }
+]
+const usageColumns: PrimaryTableCol[] = [
+  { colKey: 'model', title: '模型', width: 180 },
+  { colKey: 'runs', title: '轮次', width: 80, align: 'right' },
+  { colKey: 'inputTokens', title: '输入', width: 110, align: 'right' },
+  { colKey: 'outputTokens', title: '输出', width: 110, align: 'right' }
+]
+const auditColumns: PrimaryTableCol<AdminAuditRow>[] = [
+  { colKey: 'createdAt', title: '时间', width: 150, cell: 'auditTimeCell' },
+  { colKey: 'actor', title: '操作者', width: 90 },
+  { colKey: 'action', title: '动作', width: 170 },
+  { colKey: 'detail', title: '详情', width: 220, cell: 'detailCell' }
+]
 
 function fmt(ts: number): string {
   return new Date(ts).toLocaleString()
@@ -155,57 +185,47 @@ defineExpose({ load })
     <!-- 块一：用户列表（含角色标签与用量）。分库方案下这里只显示当前租户的成员 -->
     <h4 class="admin-panel__title">用户（{{ users.length }}）</h4>
     <p class="admin-panel__scope">当前租户：{{ tenantLabel }} · 管理员 {{ adminCount }} 人</p>
-    <t-table :data="users" :loading="loading" row-key="id" size="small" :bordered="false">
-      <t-column col-key="username" title="用户名" :width="120" />
-      <t-column col-key="role" title="角色" :width="80">
-        <template #cell="{ row }">
-          <t-tag :theme="row.role === 'admin' ? 'danger' : 'default'" variant="light">
-            {{ row.role === 'admin' ? '管理员' : '用户' }}
-          </t-tag>
-        </template>
-      </t-column>
-      <t-column col-key="createdAt" title="注册时间" :width="160">
-        <template #cell="{ row }">{{ fmt(row.createdAt) }}</template>
-      </t-column>
-      <t-column col-key="runs" title="对话轮次" :width="90" align="right" />
-      <t-column col-key="totalTokens" title="累计 token" :width="110" align="right" />
+    <t-table :data="users" :columns="userColumns" :loading="loading" row-key="id" size="small"
+      :bordered="false" :scroll="{ x: 760 }">
+      <template #roleCell="{ row }">
+        <t-tag :theme="row.role === 'admin' ? 'danger' : 'default'" variant="light">
+          {{ row.role === 'admin' ? '管理员' : '用户' }}
+        </t-tag>
+      </template>
+      <template #createdAtCell="{ row }">{{ fmt(row.createdAt) }}</template>
       <!-- 状态列：一眼看出谁被停用了，避免只靠操作按钮的文字猜当前状态 -->
-      <t-column col-key="disabled" title="状态" :width="80">
-        <template #cell="{ row }">
-          <t-tag :theme="row.disabled ? 'danger' : 'success'" variant="light">
-            {{ row.disabled ? '已停用' : '正常' }}
-          </t-tag>
-        </template>
-      </t-column>
+      <template #statusCell="{ row }">
+        <t-tag :theme="row.disabled ? 'danger' : 'success'" variant="light">
+          {{ row.disabled ? '已停用' : '正常' }}
+        </t-tag>
+      </template>
       <!-- 操作列：提权/降权、停用/启用都要二次确认；本人与最后一个 admin 的按钮禁用 -->
-      <t-column col-key="op" title="操作" :width="190">
-        <template #cell="{ row }">
-          <span class="admin-panel__ops">
-            <t-popconfirm
-              :content="row.role === 'admin' ? '确认把该用户降为普通用户？' : '确认把该用户提权为管理员？'"
-              theme="warning"
-              @confirm="changeRole(row)"
-            >
-              <t-link
-                theme="primary"
-                hover="color"
-                :disabled="!canChangeRole(row)"
-              >{{ isSelf(row) ? '本人' : !canChangeRole(row) ? '唯一管理员' : row.role === 'admin' ? '降权' : '提权' }}</t-link>
-            </t-popconfirm>
-            <t-popconfirm
-              :content="row.disabled ? '确认启用该用户？' : '停用后该用户将无法登录和调用接口，确认停用？'"
-              theme="danger"
-              @confirm="toggleStatus(row)"
-            >
-              <t-link
-                :theme="row.disabled ? 'primary' : 'danger'"
-                hover="color"
-                :disabled="isSelf(row)"
-              >{{ isSelf(row) ? '本人' : row.disabled ? '启用' : '停用' }}</t-link>
-            </t-popconfirm>
-          </span>
-        </template>
-      </t-column>
+      <template #opCell="{ row }">
+        <span class="admin-panel__ops">
+          <t-popconfirm
+            :content="row.role === 'admin' ? '确认把该用户降为普通用户？' : '确认把该用户提权为管理员？'"
+            theme="warning"
+            @confirm="changeRole(row)"
+          >
+            <t-link
+              theme="primary"
+              hover="color"
+              :disabled="!canChangeRole(row)"
+            >{{ isSelf(row) ? '本人' : !canChangeRole(row) ? '唯一管理员' : row.role === 'admin' ? '降权' : '提权' }}</t-link>
+          </t-popconfirm>
+          <t-popconfirm
+            :content="row.disabled ? '确认启用该用户？' : '停用后该用户将无法登录和调用接口，确认停用？'"
+            theme="danger"
+            @confirm="toggleStatus(row)"
+          >
+            <t-link
+              :theme="row.disabled ? 'primary' : 'danger'"
+              hover="color"
+              :disabled="isSelf(row)"
+            >{{ isSelf(row) ? '本人' : row.disabled ? '启用' : '停用' }}</t-link>
+          </t-popconfirm>
+        </span>
+      </template>
     </t-table>
 
     <!-- 块二：全局用量（总账 + 按模型拆分） -->
@@ -215,28 +235,17 @@ defineExpose({ load })
       <div class="admin-panel__stat"><span class="admin-panel__num">{{ usageTotals.inputTokens.toLocaleString() }}</span>输入 token</div>
       <div class="admin-panel__stat"><span class="admin-panel__num">{{ usageTotals.outputTokens.toLocaleString() }}</span>输出 token</div>
     </div>
-    <t-table :data="usageByModel" row-key="model" size="small" :bordered="false">
-      <t-column col-key="model" title="模型" :width="180" />
-      <t-column col-key="runs" title="轮次" :width="80" align="right" />
-      <t-column col-key="inputTokens" title="输入" :width="110" align="right" />
-      <t-column col-key="outputTokens" title="输出" :width="110" align="right" />
-    </t-table>
+    <t-table :data="usageByModel" :columns="usageColumns" row-key="model" size="small" :bordered="false"
+      :scroll="{ x: 480 }" />
 
     <!-- 块三：全局审计（最近 30 条，含全部用户） -->
     <h4 class="admin-panel__title">全局审计（最近 {{ audits.length }} 条）</h4>
-    <t-table :data="audits" :loading="loading" row-key="id" size="small" :bordered="false" max-height="260">
-      <t-column col-key="createdAt" title="时间" :width="160">
-        <template #cell="{ row }">{{ fmt(row.createdAt) }}</template>
-      </t-column>
-      <t-column col-key="actor" title="操作者" :width="100">
-        <template #cell="{ row }">{{ row.actor || '（匿名）' }}</template>
-      </t-column>
-      <t-column col-key="action" title="动作" :width="180" />
-      <t-column col-key="detail" title="详情">
-        <template #cell="{ row }">
-          <span class="admin-panel__detail" :title="detailText(row.detail)">{{ detailText(row.detail) }}</span>
-        </template>
-      </t-column>
+    <t-table :data="audits" :columns="auditColumns" :loading="loading" row-key="id" size="small"
+      :bordered="false" max-height="260" :scroll="{ x: 630 }">
+      <template #auditTimeCell="{ row }">{{ fmt(row.createdAt) }}</template>
+      <template #detailCell="{ row }">
+        <span class="admin-panel__detail" :title="detailText(row.detail)">{{ detailText(row.detail) }}</span>
+      </template>
     </t-table>
   </div>
 </template>
