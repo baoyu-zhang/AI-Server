@@ -1,10 +1,10 @@
 {
   "tag": "all-latest",
-  "timestamp": "2026-11-17T02:36:37.272Z",
+  "timestamp": "2026-11-18T13:09:55.936Z",
   "goldenVersion": "1.0.0",
   "summary": {
-    "total": 19,
-    "passed": 19,
+    "total": 32,
+    "passed": 32,
     "passRate": 1
   },
   "byGroup": {
@@ -15,6 +15,14 @@
     "计划状态机": {
       "total": 9,
       "passed": 9
+    },
+    "记忆衰减": {
+      "total": 6,
+      "passed": 6
+    },
+    "记忆分层": {
+      "total": 7,
+      "passed": 7
     }
   },
   "cases": [
@@ -433,6 +441,214 @@
           "op": "eq",
           "ok": true,
           "detail": "实际 \"skipped\" / 期望 \"skipped\""
+        }
+      ]
+    },
+    {
+      "id": "MEM-01",
+      "group": "记忆衰减",
+      "name": "最近用过的记忆强加权（×1.5）",
+      "fn": "decayFactor",
+      "ok": true,
+      "error": null,
+      "expectResults": [
+        {
+          "path": "(返回值)",
+          "op": "eq",
+          "ok": true,
+          "detail": "实际 1.5 / 期望 1.5"
+        }
+      ]
+    },
+    {
+      "id": "MEM-02",
+      "group": "记忆衰减",
+      "name": "用过但有点久 → 不加权（×1.0）",
+      "fn": "decayFactor",
+      "ok": true,
+      "error": null,
+      "expectResults": [
+        {
+          "path": "(返回值)",
+          "op": "eq",
+          "ok": true,
+          "detail": "实际 1 / 期望 1"
+        }
+      ]
+    },
+    {
+      "id": "MEM-03",
+      "group": "记忆衰减",
+      "name": "很久没用 → 轻度降权（×0.6）",
+      "fn": "decayFactor",
+      "ok": true,
+      "error": null,
+      "expectResults": [
+        {
+          "path": "(返回值)",
+          "op": "eq",
+          "ok": true,
+          "detail": "实际 0.6 / 期望 0.6"
+        }
+      ]
+    },
+    {
+      "id": "MEM-04",
+      "group": "记忆衰减",
+      "name": "几乎没再用 → 显著降权（×0.3），但不删除",
+      "fn": "decayFactor",
+      "ok": true,
+      "error": null,
+      "expectResults": [
+        {
+          "path": "(返回值)",
+          "op": "eq",
+          "ok": true,
+          "detail": "实际 0.3 / 期望 0.3"
+        }
+      ]
+    },
+    {
+      "id": "MEM-05",
+      "group": "记忆衰减",
+      "name": "从未被使用过 → 回落到创建时间判定",
+      "fn": "decayFactor",
+      "ok": true,
+      "error": null,
+      "expectResults": [
+        {
+          "path": "(返回值)",
+          "op": "eq",
+          "ok": true,
+          "detail": "实际 1.5 / 期望 1.5"
+        }
+      ]
+    },
+    {
+      "id": "MEM-06",
+      "group": "记忆衰减",
+      "name": "衰减只影响排序，不是删除依据（系数不为 0）",
+      "fn": "decayFactor",
+      "ok": true,
+      "error": null,
+      "expectResults": [
+        {
+          "path": "(返回值)",
+          "op": "gt",
+          "ok": true,
+          "detail": "实际 0.3 > 0?"
+        }
+      ]
+    },
+    {
+      "id": "MEM-07",
+      "group": "记忆分层",
+      "name": "identity 类是核心记忆（无条件注入）",
+      "fn": "isCoreMemory",
+      "ok": true,
+      "error": null,
+      "expectResults": [
+        {
+          "path": "(返回值)",
+          "op": "eq",
+          "ok": true,
+          "detail": "实际 true / 期望 true"
+        }
+      ]
+    },
+    {
+      "id": "MEM-08",
+      "group": "记忆分层",
+      "name": "constraint 类是核心记忆（硬约束不能靠检索捞）",
+      "fn": "isCoreMemory",
+      "ok": true,
+      "error": null,
+      "expectResults": [
+        {
+          "path": "(返回值)",
+          "op": "eq",
+          "ok": true,
+          "detail": "实际 true / 期望 true"
+        }
+      ]
+    },
+    {
+      "id": "MEM-09",
+      "group": "记忆分层",
+      "name": "高重要性（≥80）也算核心记忆",
+      "fn": "isCoreMemory",
+      "ok": true,
+      "error": null,
+      "expectResults": [
+        {
+          "path": "(返回值)",
+          "op": "eq",
+          "ok": true,
+          "detail": "实际 true / 期望 true"
+        }
+      ]
+    },
+    {
+      "id": "MEM-10",
+      "group": "记忆分层",
+      "name": "普通 fact 且重要性不高 → 不算核心，靠检索召回",
+      "fn": "isCoreMemory",
+      "ok": true,
+      "error": null,
+      "expectResults": [
+        {
+          "path": "(返回值)",
+          "op": "eq",
+          "ok": true,
+          "detail": "实际 false / 期望 false"
+        }
+      ]
+    },
+    {
+      "id": "MEM-11",
+      "group": "记忆分层",
+      "name": "preference 默认不算核心（可以靠相关性检索）",
+      "fn": "isCoreMemory",
+      "ok": true,
+      "error": null,
+      "expectResults": [
+        {
+          "path": "(返回值)",
+          "op": "eq",
+          "ok": true,
+          "detail": "实际 false / 期望 false"
+        }
+      ]
+    },
+    {
+      "id": "MEM-12",
+      "group": "记忆分层",
+      "name": "综合分 = 重要性 × 衰减",
+      "fn": "memoryScore",
+      "ok": true,
+      "error": null,
+      "expectResults": [
+        {
+          "path": "(返回值)",
+          "op": "eq",
+          "ok": true,
+          "detail": "实际 120 / 期望 120"
+        }
+      ]
+    },
+    {
+      "id": "MEM-13",
+      "group": "记忆分层",
+      "name": "重要性默认 50（老数据没打过分）",
+      "fn": "memoryScore",
+      "ok": true,
+      "error": null,
+      "expectResults": [
+        {
+          "path": "(返回值)",
+          "op": "eq",
+          "ok": true,
+          "detail": "实际 75 / 期望 75"
         }
       ]
     }

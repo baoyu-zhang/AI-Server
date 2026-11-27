@@ -40,6 +40,10 @@ const UNIFIED = Boolean(process.env.APP_DATA_DIR)
 const SUB_DIRS = {
   uploads: UNIFIED ? path.join(DATA_DIR, 'uploads') : path.join(__dirname, 'uploads'),
   vectorIndex: UNIFIED ? path.join(DATA_DIR, 'vector-index') : path.join(__dirname, 'vector-index'),
+  // 记忆的向量索引与文档索引物理隔离：两者都用 vectra，但共用一个索引目录的话，
+  // BM25 的 df/idf 会把"用户叫小明"这种记忆算进文档语料的统计里，
+  // 污染知识库检索的关键词打分。隔离后两套倒排统计互不影响。
+  memoryIndex: UNIFIED ? path.join(DATA_DIR, 'memory-index') : path.join(__dirname, 'memory-index'),
   images: path.join(DATA_DIR, 'images'), // 旧值就是 server/data/images，两种布局天然一致
   backups: path.join(DATA_DIR, 'backups'), // 旧值 = dirname(app.db)/backups，同样一致
   logs: UNIFIED ? path.join(DATA_DIR, 'logs') : path.join(__dirname, 'logs'),
@@ -60,6 +64,7 @@ const PATHS = {
   CANDIDATES_FILE: process.env.CANDIDATES_STORE_FILE || path.join(DATA_DIR, 'candidates.json'),
   UPLOAD_DIR: SUB_DIRS.uploads,
   VECTOR_INDEX_DIR: SUB_DIRS.vectorIndex,
+  MEMORY_INDEX_DIR: SUB_DIRS.memoryIndex,
   LOG_DIR: SUB_DIRS.logs,
   MODEL_CACHE_DIR: SUB_DIRS.modelCache
 }

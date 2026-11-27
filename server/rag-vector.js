@@ -1,9 +1,15 @@
 const { LocalIndex } = require('vectra'); // 引入 Vectra 本地向量库
 const path = require('path'); // 引入路径模块
-const { pipeline, env } = require('@xenova/transformers'); // 引入 transformers.js，本地跑 embedding 模型
 require('dotenv').config(); // 读取 .env，支持用 HF_ENDPOINT / EMBEDDING_MODEL 覆盖默认配置
+const { pipeline, env } = require('@xenova/transformers'); // 引入 transformers.js，本地跑 embedding 模型
+// 离线可用性管理：内部会设置 env.allowRemoteModels（默认 false，禁止现场下载几百 MB）。
+// 必须在任何 pipeline() 调用之前引入——放 dotenv 之后，确保 env 变量已加载。
+const local = require('./embedding-local');
+const embeddingPool = require('./embedding-pool'); // worker 线程池：把 CPU 密集的推理挪出主线程
 
-// Hugging Face 官方域名在国内经常不可达，默认走镜像；需要时可用 HF_ENDPOINT 覆盖
+// Hugging Face 官方域名在国内经常不可达，默认走镜像；需要时可用 HF_ENDPOINT 覆盖。
+// 注意：allowRemoteModels 默认已由 embedding-local 设为 false，这里只设域名，
+// 只有显式 EMBEDDING_ALLOW_DOWNLOAD=1 时才会真的联网（本地开发/构建机用途）。
 env.remoteHost = process.env.HF_ENDPOINT || 'https://hf-mirror.com/';
 
 // 本地 embedding 模型：bge-small-zh-v1.5，中文检索效果好，输出 512 维向量
@@ -38,7 +44,7 @@ let extractorPromise = null;
  */
 function getExtractor() {
   if (!extractorPromise) {
-    console.log(`⏳ 正在加载本地 embedding 模型：${EMBEDDING_MODEL}（首次需下载，之后走本地缓存）`)
+    console.log(`⏳ 正在加载本地 embedding 模型：${EMBEDDING_MODEL}（仅读本地缓存，不联网）`)
     extractorPromise = pipeline('feature-extraction', EMBEDDING_MODEL).catch(err => {
       extractorPromise = null; // 加载失败时清空，允许下次重试
       throw new Error(`本地 embedding 模型加载失败（${EMBEDDING_MODEL}）：${err.message}`)
@@ -49,28 +55,59 @@ function getExtractor() {
 
 /**
  * 文本生成embedding向量（本地推理，不走网络请求）
+ *
+ * ===== 为什么推理在 worker 线程里跑 =====
+ * @xenova/transformers 在 Node 下走 onnxruntime-node，session.run() 是**同步**的：
+ * `await extractor(...)` 只把同步结果包进 Promise，await 前后并没有让出事件循环。
+ * 实测（server/eval/probe-embedding-blocking.cjs）：
+ *   基线 lag p99 = 3ms；单条推理 5ms 无感；50 段批量 219ms → lag 峰值 209ms；
+ *   200 段批量 820ms → lag 峰值 810ms。
+ * 一次文档入库会把整个进程堵住 0.2~0.8 秒，期间所有并发请求一起卡。
+ *
+ * 所以：主线程只收发消息，推理在 embedding-worker.js 的 worker 线程里跑，
+ * 事件循环始终可用。worker 不可用时自动降级回主线程同步执行——
+ * 慢一点，但功能不中断（局部故障不能放大成全局故障）。
+ *
  * @param {string} text
  * @returns {Promise<number[]>} 归一化后的 512 维向量
  */
 async function getEmbedding(text) {
   if (!text) throw new Error('embedding 输入文本不能为空') // 模型偶尔会不传 query，提前给出明确错误
-  const extractor = await getExtractor();
-  // pooling: mean 把 token 向量池化成句向量；normalize: true 做 L2 归一化，便于余弦相似度检索
-  const output = await extractor(text, { pooling: 'mean', normalize: true });
-  return Array.from(output.data);
+  // bm25-only 模式：本地无模型且禁止联网下载。返回零向量占位，让写入路径不崩；
+  // 检索侧会按 isVectorMode() 跳过向量路，零向量不参与打分（见 retrieveCandidates）。
+  if (!local.isVectorMode()) return local.zeroVector()
+  // 降级实现：主线程同步推理（与改造前行为完全一致）
+  const fallback = async () => {
+    const extractor = await getExtractor()
+    // pooling: mean 把 token 向量池化成句向量；normalize: true 做 L2 归一化，便于余弦相似度检索
+    const output = await extractor(text, { pooling: 'mean', normalize: true })
+    return Array.from(output.data)
+  }
+  return embeddingPool.runWithFallback('embed', String(text), fallback)
 }
 
 /**
  * 批量生成 embedding 向量
+ *
+ * 注意：worker 路径与降级路径用的是**完全相同的调用方式**
+ * （pipeline 直接吃数组），保证两边产出的向量逐位一致。
+ * 如果两条路径算法有细微差别，同一条内容会得到两个不同向量，检索结果会飘，
+ * 那种 bug 极难排查——所以这里刻意不复刻"优化"两边的实现。
+ *
  * @param {string[]} texts
  * @returns {Promise<number[][]>} 每个文本对应的归一化向量
  */
 async function getEmbeddings(texts) {
   if (!Array.isArray(texts) || texts.length === 0) return []
-  const extractor = await getExtractor();
-  const output = await extractor(texts, { pooling: 'mean', normalize: true });
-  const dim = output.dims[output.dims.length - 1];
-  return texts.map((_, i) => Array.from(output.data.slice(i * dim, (i + 1) * dim)));
+  // bm25-only：给每条一个零向量占位，文档仍能入库并被 BM25 检索到（语料取自 metadata.content）
+  if (!local.isVectorMode()) return texts.map(() => local.zeroVector())
+  const fallback = async () => {
+    const extractor = await getExtractor()
+    const output = await extractor(texts, { pooling: 'mean', normalize: true })
+    const dim = output.dims[output.dims.length - 1]
+    return texts.map((_, i) => Array.from(output.data.slice(i * dim, (i + 1) * dim)))
+  }
+  return embeddingPool.runWithFallback('embedBatch', texts, fallback)
 }
 
 /**
@@ -280,6 +317,17 @@ function bm25Search(bm25Index, query, topK, filter, userId) {
  * @returns {Promise<{denseHits: Array, keywordHits: Array}>}
  */
 async function retrieveCandidates(query, pool, filter, userId) {
+  // bm25-only 模式（本地无模型、禁止联网下载）：完全跳过向量路。
+  // 关键不是"省一次查询"，而是绝不能调用 pipeline —— 那会触发几百 MB 下载并卡住首屏。
+  // 此时返回空 denseHits，RRF 融合会自然退化为"只有 BM25 一路命中"。
+  if (!local.isVectorMode()) {
+    const bm25Index = await getBm25Index();
+    return {
+      denseHits: [],
+      keywordHits: bm25Search(bm25Index, query, pool, filter, userId)
+    };
+  }
+
   // embedding 推理与倒排索引构建互不依赖，必须并行；串行会让两段耗时直接相加
   const [queryVector, bm25Index] = await Promise.all([getEmbedding(query), getBm25Index()]);
   // Vectra 0.15 的签名是 queryItems(vector, query, topK, filter, isBm25)，这里只用语义那一路
@@ -617,5 +665,8 @@ module.exports = {
   getJobs, // 岗位清单：按 metadata.jobId 聚合
   deleteDocument,
   deleteDocumentByFileId, // P2：按 metadata.fileId 精确删除（老条目回落 fileName 匹配）
-  clearVectorIndex
+  clearVectorIndex,
+  // 离线模式体检：给健康检查与启动日志用，判断当前是 vector 还是 bm25-only
+  getEmbeddingMode: local.getEmbeddingMode,
+  describeEmbeddingMode: local.describeMode
 }

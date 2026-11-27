@@ -40,12 +40,24 @@
           :popup-props="{ attach: 'body' }"
         />
       </div>
-      <input ref="fileInputRef" type="file" accept=".md,.pdf,.docx" hidden @change="onFileChange" />
+      <input ref="fileInputRef" type="file" accept=".md,.pdf,.docx" multiple hidden @change="onFileChange" />
       <t-button block variant="outline" :loading="uploading" @click="pickFile">
         <template #icon><UploadIcon /></template>
-        {{ uploading ? '正在入库…' : '上传文档' }}
+        {{ uploading ? `正在入库 ${uploadProgress}` : '上传文档（可多选）' }}
       </t-button>
-      <p class="doc-upload__tip">支持 .md / .pdf / .docx（Word），单文件不超过 10MB</p>
+      <p class="doc-upload__tip">支持 .md / .pdf / .docx（Word），可一次选多个批量入库；单文件不超过 20MB，单次最多 20 个</p>
+      <!-- 批量结果汇总：逐个文件一行，成功/失败用颜色区分，失败原因直接显示，不用去控制台找 -->
+      <div v-if="batchReport.length" class="doc-upload__report">
+        <div class="doc-upload__report-head">
+          批量结果：{{ batchSucceeded }} 成功 / {{ batchFailed }} 失败
+          <t-button variant="text" size="small" @click="batchReport = []">收起</t-button>
+        </div>
+        <div v-for="(item, i) in batchReport" :key="i" class="doc-upload__report-row" :class="{ 'is-fail': !item.ok }">
+          <span class="doc-upload__report-mark">{{ item.ok ? '✓' : '✗' }}</span>
+          <span class="doc-upload__report-name" :title="item.originalName">{{ item.originalName }}</span>
+          <span class="doc-upload__report-msg">{{ item.ok ? `${item.chunkCount} 段${item.renamed ? '（同名另存）' : ''}` : item.error }}</span>
+        </div>
+      </div>
     </div>
 
     <!-- 文档列表 -->
@@ -117,6 +129,19 @@ const loading = ref(false)
 const uploading = ref(false)
 const deleting = ref('')
 const fileInputRef = ref<HTMLInputElement | null>(null)
+
+// 批量上传结果：逐文件保留，成功后展示在上传区下方，失败原因直接可见
+interface BatchResultItem {
+  ok: boolean
+  originalName: string
+  chunkCount?: number
+  renamed?: boolean
+  error?: string
+}
+const batchReport = ref<BatchResultItem[]>([])
+const batchSucceeded = computed(() => batchReport.value.filter(r => r.ok).length)
+const batchFailed = computed(() => batchReport.value.filter(r => !r.ok).length)
+const uploadProgress = ref('')
 
 // ========== 上传时的业务标签 ==========
 // 为什么这三个字段放在上传前而不是上传后补：metadata 只在入库那一刻写进去，
@@ -205,31 +230,46 @@ function pickFile() {
   fileInputRef.value?.click()
 }
 
-// 上传流程：服务端一次完成「解析 → 切块 → 入库」，前端只发一次请求
-// 同名文件的处理交给服务端：同一候选人重传=覆盖，不同候选人=自动另存 -2
+// 上传流程：一次可多选，走 /api/upload-docs 批量接口，服务端逐文件解析 → 切块 → 入库。
+// 单文件也走批量接口（后端同样支持），两条路径口径一致，前端只维护一套结果处理。
+// 同名文件的处理交给服务端：同一候选人重传=覆盖，不同候选人=自动另存 -2。
 async function onFileChange(e: Event) {
   const input = e.target as HTMLInputElement
-  const file = input.files?.[0]
-  if (!file) return
-  input.value = '' // 清空选择，允许再次上传同一个文件
+  const files = Array.from(input.files || [])
+  input.value = '' // 清空选择，允许再次上传同一批文件
+  if (!files.length) return
+
   uploading.value = true
+  batchReport.value = []
+  uploadProgress.value = `0/${files.length}`
   try {
     const form = new FormData()
-    form.append('file', file)
+    for (const file of files) form.append('files', file) // 后端 batchUpload.array('files')
     form.append('docType', docType.value)
     if (candidateId.value.trim()) form.append('candidateId', candidateId.value.trim())
     if (jobId.value.trim()) form.append('jobId', jobId.value.trim())
-    const saved = await request<{ filename: string; chunkCount: number; msg: string; renamed?: boolean }>(
-      '/api/upload-doc',
-      { method: 'POST', body: form }
-    )
-    const tip = `《${saved.filename}》${saved.msg || `入库成功，共 ${saved.chunkCount} 个片段`}`
-    // 改名说明库里已有别的候选人的同名文件，得让人知道，否则会以为覆盖了旧文件
-    if (saved.renamed) MessagePlugin.warning(`${tip}（同名文件属于其他对象，已另存）`)
-    else MessagePlugin.success(tip)
+
+    const data = await request<{
+      ok: boolean
+      total: number
+      succeeded: number
+      failed: number
+      results: BatchResultItem[]
+    }>('/api/upload-docs', { method: 'POST', body: form })
+
+    batchReport.value = data.results || []
+    uploadProgress.value = `${data.succeeded}/${data.total}`
+    if (data.failed === 0) {
+      MessagePlugin.success(`批量入库完成，成功 ${data.succeeded} 个文件`)
+    } else if (data.succeeded === 0) {
+      MessagePlugin.error(`${data.failed} 个文件全部失败，请查看下方原因`)
+    } else {
+      MessagePlugin.warning(`批量入库：成功 ${data.succeeded} 个，失败 ${data.failed} 个，请查看下方原因`)
+    }
     await Promise.all([loadDocuments(), loadOptions()])
     emit('changed')
   } catch (err) {
+    // 整批被拒（格式不符 / 超限 / 业务标签缺失）：后端返回 400，一条错误提示即可
     MessagePlugin.error((err as Error).message)
   } finally {
     uploading.value = false
@@ -313,6 +353,49 @@ defineExpose({ loadDocuments, loadOptions })
   color: var(--td-text-color-placeholder);
   line-height: 1.5;
 }
+
+/* 批量结果：成功绿、失败红，失败原因过长时省略但保留 title 悬浮查看 */
+.doc-upload__report {
+  margin-top: var(--td-comp-margin-s);
+  border: 1px solid var(--td-component-stroke);
+  border-radius: var(--td-radius-medium);
+  padding: var(--td-comp-paddingTB-s) var(--td-comp-paddingLR-s);
+  background: var(--td-bg-color-secondarycontainer);
+}
+.doc-upload__report-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--td-font-size-body-small);
+  color: var(--td-text-color-secondary);
+  margin-bottom: 2px;
+}
+.doc-upload__report-row {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  font-size: var(--td-font-size-body-small);
+  line-height: 1.7;
+}
+.doc-upload__report-mark { flex: 0 0 auto; color: var(--td-success-color); }
+.doc-upload__report-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--td-text-color-primary);
+}
+.doc-upload__report-msg {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--td-text-color-placeholder);
+}
+.doc-upload__report-row.is-fail .doc-upload__report-mark { color: var(--td-error-color); }
+.doc-upload__report-row.is-fail .doc-upload__report-msg { color: var(--td-error-color); }
 
 .doc-list {
   flex: 1;

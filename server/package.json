@@ -15,8 +15,14 @@
     "test": "echo \"Error: no test specified\" && exit 1",
     "test:agui": "node test-agui-protocol.mjs",
     "test:weather": "node test-weather.cjs",
+    "test:memory": "node test-memory.cjs",
+    "test:memory-e2e": "node test-memory-e2e.cjs",
+    "test:async-context": "node test-async-context.cjs",
+    "test:embedding-worker": "node test-embedding-worker.cjs",
     "eval": "node eval/run-eval.js",
     "eval:behavior": "node eval/run-behavior.js",
+    "eval:probe-memory": "node eval/probe-memory-embedding.cjs",
+    "eval:probe-blocking": "node eval/probe-embedding-blocking.cjs",
     "eval:all": "node eval/eval-all.js",
     "eval:quick": "node eval/eval-all.js --quick",
     "eval:ingest": "node eval/ingest-corpus.js",
@@ -51,6 +57,7 @@
     "markdown-it": "^15.0.3",
     "multer": "^2.4.0",
     "pdf-parse": "^2.4.5",
-    "vectra": "^0.15.0"
+    "vectra": "^0.15.0",
+    "zod": "^4.6.7"
   }
 }

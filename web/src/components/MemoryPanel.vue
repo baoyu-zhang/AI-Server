@@ -42,6 +42,15 @@ const items = ref<MemoryItem[]>([]) // 记忆列表
 const loading = ref(false) // 列表加载中（首次进入 / 删除后刷新）
 const deletingId = ref('') // 正在删除的条目 id：给按钮转圈，并防止连点发出多份 DELETE
 
+// ===== 检索索引同步状态 =====
+// 后端在 GET /api/memory 时会比对「SQLite 里的有效记忆数」和「向量索引里的条数」，
+// 不一致就说明索引漏建了或残留了。这段记忆检索不到，AI 也就用不上它。
+// 触发场景：① 记忆功能上线前写入的存量记忆；② 换机器部署或备份只带了 .db 没带索引目录。
+const indexOutOfSync = ref(false) // 索引与记忆库是否不同步
+const indexTotal = ref(0) // 索引里的条数
+const dbTotal = ref(0) // 记忆库里的有效条数
+const rebuilding = ref(false) // 重建中：给按钮转圈并防连点
+
 /** 时间戳 → 本地可读时间；后端偶尔给 0/空值时显示占位符而不是 Invalid Date */
 function fmt(ts: number): string {
   return ts ? new Date(ts).toLocaleString() : '—'
@@ -54,12 +63,45 @@ function fmt(ts: number): string {
 async function load() {
   loading.value = true
   try {
-    const res = await request<{ ok: boolean; data: MemoryItem[] }>('/api/memory')
+    const res = await request<{
+      ok: boolean
+      data: MemoryItem[]
+      indexTotal?: number
+      dbTotal?: number
+      indexOutOfSync?: boolean
+    }>('/api/memory')
     items.value = res.data ?? []
+    indexOutOfSync.value = !!res.indexOutOfSync
+    indexTotal.value = res.indexTotal ?? 0
+    dbTotal.value = res.dbTotal ?? items.value.length
   } catch (e: any) {
     MessagePlugin.error(e?.message || '加载记忆失败')
   } finally {
     loading.value = false
+  }
+}
+
+/**
+ * 重建记忆检索索引（对账：补建缺失的、清掉多余的、内容变了的删了重建）。
+ *
+ * 什么时候需要点它：索引与记忆库不同步时（页面顶部会提示）。
+ * 平时不需要手动调——新增记忆、删除记忆、旧记忆被新事实取代，都会自动同步索引。
+ * 重建是幂等的，重复点不会产生副作用，只是会重算一遍向量。
+ */
+async function rebuildIndex() {
+  if (rebuilding.value) return
+  rebuilding.value = true
+  try {
+    const res = await request<{ ok: boolean; indexed: number; removed: number; rebuilt: number; total: number }>(
+      '/api/memory/reindex',
+      { method: 'POST' }
+    )
+    MessagePlugin.success(`索引已重建：补建 ${res.indexed} 条，清理 ${res.removed} 条`)
+    await load()
+  } catch (e: any) {
+    MessagePlugin.error(e?.message || '重建索引失败')
+  } finally {
+    rebuilding.value = false
   }
 }
 
@@ -94,6 +136,17 @@ defineExpose({ load }) // 供 SidePanel.onTabChange 切页刷新
       <template #message>
         这是 AI 在对话中记住的关于你的事实（偏好、身份、约定等），用于让后续回答更贴合你。
         记忆由 AI 自动记录，可随时删除；删除后立即生效，不会再影响之后的对话。
+      </template>
+    </t-alert>
+
+    <!-- 索引不同步告警：只在真的对不上时出现。
+         这段记忆检索不到，AI 也就用不上它——属于"看起来正常、实际失效"的坑，
+         所以必须显式告诉用户并给一键修复，而不是默默降级。 -->
+    <t-alert v-if="indexOutOfSync" theme="warning" class="memory-panel__sync">
+      <template #message>
+        检索索引与记忆库不同步（索引 {{ indexTotal }} 条 / 记忆 {{ dbTotal }} 条），
+        索引缺失的记忆无法被检索到。
+        <t-button size="small" variant="outline" :loading="rebuilding" @click="rebuildIndex">重建索引</t-button>
       </template>
     </t-alert>
 
@@ -134,6 +187,9 @@ defineExpose({ load }) // 供 SidePanel.onTabChange 切页刷新
   background: var(--td-bg-color-container);
 }
 .memory-panel__tip {
+  margin-bottom: var(--td-comp-margin-m);
+}
+.memory-panel__sync {
   margin-bottom: var(--td-comp-margin-m);
 }
 .memory-panel__head {

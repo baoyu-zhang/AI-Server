@@ -24,6 +24,7 @@ const {
   countImageParts, countLastUserImages, planImageMount, attachImagesToLastUserMessage
 } = require('../chat-core')
 const { buildPlan, advancePlan, settlePlan } = require('../plan-core')
+const { decayFactor, isCoreMemory, memoryScore } = require('../memory-store')
 
 const RESULTS_DIR = path.join(__dirname, 'results')
 
@@ -35,7 +36,12 @@ const FN_MAP = {
   attachImagesToLastUserMessage,
   buildPlan,
   advancePlan,
-  settlePlan
+  settlePlan,
+  // 记忆层：衰减系数、核心记忆判定、综合分
+  // 这三个是纯函数、不碰 IO，所以能进 golden set（其余记忆函数要 DB，不适合）。
+  decayFactor,
+  isCoreMemory,
+  memoryScore
 }
 
 /** 取命令行 tag（第一个不以 - 开头的参数） */

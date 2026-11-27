@@ -34,6 +34,16 @@ const MAX_AGENT_STEPS = Number(process.env.MAX_AGENT_STEPS) || 5 // 单轮最多
 // 本项目 .env 已覆盖为 6000；部署到新环境时记得同步设置，按模型上下文窗口的 30%~50% 取，通常 6000~20000。
 const MAX_CONTEXT_TOKENS = Number(process.env.MAX_CONTEXT_TOKENS) || 1000 // 上下文 token 上限
 
+// 模型响应空闲超时：距上一个 chunk 超过这个时间没有任何输出，就主动中止本轮。
+// 为什么是"空闲"而不是"总时长"：深度思考模型（reasoner）可能思考一两分钟才出字，
+// 但只要持续有输出就是正常的；固定总超时会误杀长回答。空闲超时只抓"真挂住"——
+// key 余额耗尽、上游连接僵死、网络黑洞这类一个字都不返回的情况，线上偶发"转圈不返回"多是这个。
+// 默认 120 秒；0 = 关闭（回滚用）。用环境变量覆盖，便于Gray release/故障回滚。
+const MODEL_IDLE_TIMEOUT_MS = (() => {
+  const n = Number(process.env.MODEL_IDLE_TIMEOUT_MS)
+  return Number.isFinite(n) && n > 0 ? n : (n === 0 ? 0 : 120000)
+})()
+
 // ===== 2. token 统计：DeepSeek 未提供官方 npm 分词库，这里用 cl100k_base 编码做近似统计 =====
 // 放在模块顶层只执行一次：getEncoding() 要加载几 MB 词表，
 // 若写在 getTextToken 内部，每次统计都会重新加载，一段 20 条消息的对话就能把 CPU 打满。
@@ -177,10 +187,27 @@ function buildAttachmentSystemPrompt(sessionId) {
  * 没有时间的记忆列表里两条矛盾的偏好无法分谁新谁旧，模型只能瞎猜。
  * 冲突处理规则写在 system 而不是工具 description：工具描述只在模型考虑调工具时
  * 被重点阅读，"发现矛盾要更新记忆"是每轮都该生效的常驻约束。
+ *
+ * ===== v6 改造：注入内容由路由层预先构建 =====
+ * 原来这里是"listMemories 全量注入"。现在改成"核心记忆全量 + 一般记忆按需检索"，
+ * 而检索需要向量 embedding（异步）。但本文件必须保持**同步**——
+ * prepareChatStream 里 await 掉 streamText 就会让流式彻底失效。
+ * 所以异步部分拆到 memory-context.js，由路由层先 await 出结果，
+ * 通过 memoryContext 参数传进来。本函数退化成"渲染 + 兜底"：
+ *   传了 memoryContext → 用它；
+ *   没传（老调用方 / 检索失败）→ 回落到全量注入，行为与从前一致。
+ *
  * @param {string} userId 用户 id；没传（老调用方）返回空串，行为与从前一致
+ * @param {{prompt?:string}} [memoryContext] 路由层预构建的记忆上下文
  */
-function buildMemorySystemPrompt(userId) {
+function buildMemorySystemPrompt(userId, memoryContext) {
   if (!userId) return ''
+  // 路由层已经构建好上下文 → 直接用
+  if (memoryContext && typeof memoryContext.prompt === 'string' && memoryContext.prompt) {
+    return memoryContext.prompt
+  }
+  // 兜底：全量注入（老行为）。记忆条数不多时它仍然是对的，
+  // 而且它保证了"检索链路出任何问题时，模型至少还能看到用户的身份与硬约束"。
   const memories = listMemories(userId)
   if (!memories.length) return ''
   const list = memories
@@ -372,6 +399,56 @@ function defaultStepLogger(tag) {
   }
 }
 
+/**
+ * 给一次流式生成装"空闲看门狗"：距上一次输出超过 MODEL_IDLE_TIMEOUT_MS 就中止。
+ *
+ * 实现要点：
+ *   - 每收到一个 chunk 就重置计时器（通过 streamText 的 onChunk 回调调用 touch()）。
+ *     所以正常情况下（哪怕模型想很久但持续吐字）永远不超时；只有"一个字都不来"才触发。
+ *   - 与客户端断开信号合并：AbortSignal.any 是 Node 20.3+ 内置，任一触发都会中止。
+ *   - 超时时给一个可识别的 reason，协议层能把它转成明确的 RUN_ERROR，
+ *     而不是让用户面对一个无声结束的空回复。
+ *   - 计时器必须 unref()：否则短命脚本/测试进程会被这个 2 分钟的 timer 吊住不退出。
+ *
+ * @param {AbortSignal} [clientSignal] 客户端断开信号（可选）
+ * @param {string} logTag 日志前缀
+ * @returns {{signal: AbortSignal, touch: Function, timedOut: Function, cleanup: Function}}
+ */
+function createIdleWatchdog(clientSignal, logTag) {
+  if (!MODEL_IDLE_TIMEOUT_MS) {
+    // 超时功能关闭：只透传客户端信号，行为与改造前完全一致
+    return {
+      signal: clientSignal,
+      touch: () => {},
+      timedOut: () => false,
+      cleanup: () => {}
+    }
+  }
+
+  const controller = new AbortController()
+  let timer = null
+  let didTimeout = false
+
+  const arm = () => {
+    if (timer) clearTimeout(timer)
+    timer = setTimeout(() => {
+      didTimeout = true
+      console.warn(`[${logTag}] 模型响应空闲超过 ${MODEL_IDLE_TIMEOUT_MS}ms，主动中止本轮`)
+      controller.abort(new Error('模型响应超时（长时间无输出）'))
+    }, MODEL_IDLE_TIMEOUT_MS)
+    timer.unref() // 不阻止进程退出
+  }
+
+  arm()
+  const signals = clientSignal ? [clientSignal, controller.signal] : [controller.signal]
+  return {
+    signal: AbortSignal.any(signals),
+    touch: arm, // 每个 chunk 调一次，重置空闲计时
+    timedOut: () => didTimeout,
+    cleanup: () => { if (timer) clearTimeout(timer) }
+  }
+}
+
 // ===== 4. 主入口：把消息变成一次模型调用 =====
 /**
  * 准备并启动一次模型流式生成（两个端点共用）
@@ -391,6 +468,8 @@ function defaultStepLogger(tag) {
  *        与附件清单 instructions 拼接后走 streamText 的 instructions 选项
  * @param {string} [params.sessionId] 会话 id，用于取本次会话的附件
  * @param {string} [params.userId] 用户 id，用于注入跨会话长期记忆（OpenAI 端点与 /agui 都要传）
+ * @param {{prompt?:string}} [params.memoryContext] 路由层预构建的记忆上下文（memory-context.js）。
+ *        传了就用它；不传则回落到"全量注入"的旧行为。
  * @param {object} params.tools 工具集合（含 execute）
  * @param {AbortSignal} [params.abortSignal] 客户端断开时中止模型流
  * @param {Function} [params.onFinish] 生成结束回调（协议层写自己的结束事件）
@@ -405,6 +484,7 @@ function prepareChatStream({
   systemPrompt,
   sessionId,
   userId,
+  memoryContext,
   model,
   thinking,
   tools,
@@ -413,6 +493,9 @@ function prepareChatStream({
   onStepFinish,
   logTag = 'chat'
 }) {
+  // 空闲看门狗：合并客户端断开信号，持续有输出就一直续期，只有长时间无输出才中止。
+  // cleanup 必须在流消费结束（含异常）时调用，见协议层 finally。
+  const watchdog = createIdleWatchdog(abortSignal, logTag)
   const { trimmedMessages, isTrimmed, droppedCount } = trimMessages(messages) // 控制上下文长度
   // 系统提示三路来源拼成一份：调用方自带（OpenAI 兼容端点转发的 system 消息）
   // + 附件清单（本次会话）+ 长期记忆（跨会话，按用户）。
@@ -422,7 +505,7 @@ function prepareChatStream({
   const instructions = [
     SAFETY_INSTRUCTIONS,
     systemPrompt,
-    buildMemorySystemPrompt(userId), // 记忆放附件清单前面：身份类信息比"上传了什么"更靠前
+    buildMemorySystemPrompt(userId, memoryContext), // 记忆放附件清单前面：身份类信息比"上传了什么"更靠前
     buildAttachmentSystemPrompt(sessionId)
   ].filter(Boolean).join('\n\n')
   // ===== 图片：正常情况已经由 aguiToChatMessages 挂好了，这里只剩"裁剪兜底" =====
@@ -464,13 +547,19 @@ function prepareChatStream({
     // 模型调完一次工具就结束，不会基于工具结果继续推理。
     stopWhen: stepCountIs(MAX_AGENT_STEPS),
     // 条件展开而不是直接传 undefined：某些 provider 把显式 undefined 当成"传了空值"而报错
-    ...(abortSignal ? { abortSignal } : {}),
+    ...(watchdog.signal ? { abortSignal: watchdog.signal } : {}),
+    // 每个 chunk 续期一次空闲计时器：真正在输出的流（哪怕很慢）永远不会被误杀
+    onChunk: () => watchdog.touch(),
     onStepFinish: onStepFinish || defaultStepLogger(logTag),
     ...(onFinish ? { onFinish } : {})
   })
 
   return {
     result,
+    // 空闲看门狗的收尾接口：流消费结束（含异常/客户端断开）后必须调 cleanup 清计时器；
+    // timedOut() 让协议层能区分"超时中止"与"正常结束/用户取消"，下发正确的结束事件。
+    cleanupWatchdog: watchdog.cleanup,
+    didTimeout: watchdog.timedOut,
     // meta 让协议层能打印/下发"裁了几条、用的哪个模型、图片几张"，不用自己再算一遍。
     // 注意 tokenCount 算的是 modelMessages（已含图片 part，但图片不计 token），
     // 与裁剪时算的入参口径不完全一致，看日志时别把两个数直接对比。
