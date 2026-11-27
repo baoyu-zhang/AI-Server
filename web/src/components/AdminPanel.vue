@@ -6,9 +6,10 @@
   普通用户直接 curl /api/admin/* 会得到 403，改前端代码绕不过去。
 -->
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { MessagePlugin } from 'tdesign-vue-next'
 import { authHeaders, clearAuth, currentUser } from '../api/auth'
+import { currentTenantId } from '../api/tenant'
 
 // 统一请求封装（与 DocPanel/KeyPanel 同一套约定）
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
@@ -51,6 +52,12 @@ const usageTotals = ref<{ runs: number; inputTokens: number; outputTokens: numbe
 const usageByModel = ref<{ model: string; runs: number; inputTokens: number; outputTokens: number }[]>([])
 const audits = ref<AdminAuditRow[]>([])
 const loading = ref(false)
+
+/** 当前页只管当前租户的 users 表（分库方案），把范围明写出来，免得管理员以为自己在管全平台。 */
+const tenantLabel = computed(() => currentTenantId() || 'default')
+
+/** 服务端还有一道「不能降最后一个 admin」，前端先算出来把按钮禁掉：少一次注定 400 的往返。 */
+const adminCount = computed(() => users.value.filter(u => u.role === 'admin').length)
 
 function fmt(ts: number): string {
   return new Date(ts).toLocaleString()
@@ -115,6 +122,29 @@ async function toggleStatus(row: AdminUserRow) {
   }
 }
 
+/** 改角色前的前端拦截：不能改自己、不能把最后一个 admin 降权（与服务端三道防自锁对齐）。 */
+function canChangeRole(row: AdminUserRow): boolean {
+  if (isSelf(row)) return false
+  return !(row.role === 'admin' && adminCount.value <= 1)
+}
+
+/** 提权 / 降权。真正的权限判断仍由服务端 requireAdmin + 白名单拦截，这里只做体验。 */
+async function changeRole(row: AdminUserRow) {
+  if (!canChangeRole(row)) return
+  const role = row.role === 'admin' ? 'user' : 'admin'
+  try {
+    await request(`/api/admin/users/${encodeURIComponent(row.id)}/role`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role })
+    })
+    MessagePlugin.success(role === 'admin' ? '已提权为管理员' : '已降为普通用户')
+    await load()
+  } catch (e: any) {
+    MessagePlugin.error(e?.message || '修改角色失败')
+  }
+}
+
 onMounted(load)
 
 defineExpose({ load })
@@ -122,8 +152,9 @@ defineExpose({ load })
 
 <template>
   <div class="admin-panel">
-    <!-- 块一：用户列表（含角色标签与用量） -->
+    <!-- 块一：用户列表（含角色标签与用量）。分库方案下这里只显示当前租户的成员 -->
     <h4 class="admin-panel__title">用户（{{ users.length }}）</h4>
+    <p class="admin-panel__scope">当前租户：{{ tenantLabel }} · 管理员 {{ adminCount }} 人</p>
     <t-table :data="users" :loading="loading" row-key="id" size="small" :bordered="false">
       <t-column col-key="username" title="用户名" :width="120" />
       <t-column col-key="role" title="角色" :width="80">
@@ -146,20 +177,33 @@ defineExpose({ load })
           </t-tag>
         </template>
       </t-column>
-      <!-- 操作列：停用/启用前二次确认；本人那行按钮禁用，且不弹确认 -->
-      <t-column col-key="op" title="操作" :width="80">
+      <!-- 操作列：提权/降权、停用/启用都要二次确认；本人与最后一个 admin 的按钮禁用 -->
+      <t-column col-key="op" title="操作" :width="190">
         <template #cell="{ row }">
-          <t-popconfirm
-            :content="row.disabled ? '确认启用该用户？' : '停用后该用户将无法登录和调用接口，确认停用？'"
-            theme="danger"
-            @confirm="toggleStatus(row)"
-          >
-            <t-link
-              :theme="row.disabled ? 'primary' : 'danger'"
-              hover="color"
-              :disabled="isSelf(row)"
-            >{{ isSelf(row) ? '本人' : row.disabled ? '启用' : '停用' }}</t-link>
-          </t-popconfirm>
+          <span class="admin-panel__ops">
+            <t-popconfirm
+              :content="row.role === 'admin' ? '确认把该用户降为普通用户？' : '确认把该用户提权为管理员？'"
+              theme="warning"
+              @confirm="changeRole(row)"
+            >
+              <t-link
+                theme="primary"
+                hover="color"
+                :disabled="!canChangeRole(row)"
+              >{{ isSelf(row) ? '本人' : !canChangeRole(row) ? '唯一管理员' : row.role === 'admin' ? '降权' : '提权' }}</t-link>
+            </t-popconfirm>
+            <t-popconfirm
+              :content="row.disabled ? '确认启用该用户？' : '停用后该用户将无法登录和调用接口，确认停用？'"
+              theme="danger"
+              @confirm="toggleStatus(row)"
+            >
+              <t-link
+                :theme="row.disabled ? 'primary' : 'danger'"
+                hover="color"
+                :disabled="isSelf(row)"
+              >{{ isSelf(row) ? '本人' : row.disabled ? '启用' : '停用' }}</t-link>
+            </t-popconfirm>
+          </span>
         </template>
       </t-column>
     </t-table>
@@ -205,6 +249,16 @@ defineExpose({ load })
 }
 .admin-panel__title:first-child {
   margin-top: 0;
+}
+.admin-panel__scope {
+  margin: 0 0 var(--td-comp-margin-s);
+  font-size: 12px;
+  color: var(--td-text-color-secondary);
+}
+.admin-panel__ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
 }
 .admin-panel__stats {
   display: flex;

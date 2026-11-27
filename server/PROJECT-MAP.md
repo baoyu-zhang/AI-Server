@@ -268,6 +268,15 @@ header 不受代理影响，本地/生产行为一致。规则和后端 `tenant-
   无需改 hosts），Vite 代理把 header 透传到后端。
 - 无子域名（裸域名 / localhost / IP）→ 不注入头 → 默认租户，界面与改造前一致。
 
+### 前端租户内 RBAC 管理页（`web/src/components/AdminPanel.vue`）
+
+侧栏「管理」页签只在 `currentUser.role === 'admin'` 时出现（SidePanel.vue 的 `v-if="isAdmin"`）。
+成员列表、角色标签、停用/启用早已存在，本轮补上「提权 / 降权」：
+`PATCH /api/admin/users/:id/role`，二次确认后重拉列表。
+前端先算当前租户的 `adminCount`，禁掉「改自己」和「降最后一个 admin」两个按钮，
+与服务端三道防自锁同口径；页头显示当前租户 ID（来自 `currentTenantId()`），
+避免管理员误以为自己管的是全平台。前端隐藏只是体验，真权限仍在服务端 `requireAdmin`。
+
 ### `test-tenant-rbac.py`（租户内 RBAC 端到端测试，18 条）
 
 需先起服务：`BASE_URL=http://127.0.0.1:3000 python3 server/test-tenant-rbac.py`。

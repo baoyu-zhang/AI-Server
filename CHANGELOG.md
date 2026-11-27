@@ -127,6 +127,17 @@
   - 集成测试 `server/test-batch-upload.py`（需先起服务，11 条：正常批量/部分失败/格式拒绝/
     超限/孤儿清理/单文件兼容/覆盖幂等），实测 11/11 通过；前端 `vue-tsc && vite build` 通过。
 
+- **前端租户内 RBAC 管理页**：`AdminPanel.vue` 原有用户列表、角色标签、用量与停用按钮，
+  这次补齐最关键的「提权 / 降权」操作——通过 `PATCH /api/admin/users/:id/role` 改角色，
+  二次确认后重拉列表，状态以服务端为准。
+  - 前端先算 `adminCount` 并禁掉「最后一名管理员的降权」和「改自己」两个按钮，
+    与服务端三道防自锁口径一致；真权限仍由后端 requireAdmin + role 白名单把关，
+    隐藏按钮只是体验优化，不是安全边界。
+  - 页头显示「当前租户：xxx · 管理员 N 人」，明确分库方案下管理范围是当前租户，
+    不是全平台。平台级租户管理仍只在默认库 admin 的 `/api/admin/tenants`。
+  - 验证：`npm run build`（`vue-tsc -b && vite build`）通过；后端角色接口由
+    `test-tenant-rbac.py` 18/18 覆盖。
+
 ### 修复
 
 - **记忆混合检索测试误判成 bm25-only（34 条里 1 条假失败）**：`test-memory-hybrid.cjs`
