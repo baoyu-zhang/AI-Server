@@ -268,11 +268,24 @@ header 不受代理影响，本地/生产行为一致。规则和后端 `tenant-
   无需改 hosts），Vite 代理把 header 透传到后端。
 - 无子域名（裸域名 / localhost / IP）→ 不注入头 → 默认租户，界面与改造前一致。
 
+### 前端路由：`/chat` 与 `/console/*`（`web/src/router/index.ts`）
+
+聊天与管理后台拆成两套路由，后端零改动（`server/index.js` 的 SPA fallback 已把
+非 `/api` 的 GET 全回 `index.html`，深链刷新不 404）：
+- `/chat` → `views/ChatView.vue`：聊天主场景，右侧面板只留文档 / 候选人 / 记忆，
+  顶部另有「控制台」入口。
+- `/console/{usage,keys,webhooks,account,members}` → `views/console/ConsoleLayout.vue`
+  + 五个现有 Panel 组件原样复用为子路由；全宽展示，表格不再在 420px 窄栏里横滚。
+- `App.vue` 瘦身为壳：登录门 + 401 处理 + `<router-view>`。`authed` 提到
+  `api/auth.ts` 共享，`setAuthResetHandler` 让壳在登出/401 时清掉 ChatView 局部的
+  引擎状态；登出统一回 `/chat`。
+- `router.beforeEach` 对 `meta.requiresAdmin` 做前端守卫（普通用户访问
+  `/console/members` 弹回用量页）；真权限仍在服务端 `requireAdmin`。
+
 ### 前端租户内 RBAC 管理页（`web/src/components/AdminPanel.vue`）
 
-「管理」面板入口只在 `currentUser.role === 'admin'` 时出现（`App.vue` 的 `panelOptions`；
-改造前是 SidePanel.vue 的 `v-if="isAdmin"` 页签）。布局改版后导航移到页面左上角切换器，
-面板从右侧展开，`SidePanel.vue` 只按 `activeTab` 渲染内容。
+现在挂在 `/console/members`（改造前是 App.vue 面板切换器里的「管理」项，
+更早是 SidePanel.vue 的 `v-if="isAdmin"` 页签）。
 成员列表、角色标签、停用/启用早已存在，本轮补上「提权 / 降权」：
 `PATCH /api/admin/users/:id/role`，二次确认后重拉列表。
 前端先算当前租户的 `adminCount`，禁掉「改自己」和「降最后一个 admin」两个按钮，

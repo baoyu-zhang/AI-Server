@@ -6,6 +6,7 @@ import TDesign from 'tdesign-vue-next'
 import TDesignChat from '@tdesign-vue-next/chat'
 import 'tdesign-vue-next/dist/tdesign.css'
 import { loadBranding } from './config/branding'
+import router from './router'
 
 const pinia = createPinia()
 pinia.use(piniaPluginPersistedstate)
@@ -17,6 +18,7 @@ pinia.use(piniaPluginPersistedstate)
 loadBranding().finally(() => {
   createApp(App)
     .use(pinia)
+    .use(router)
     .use(TDesign)
     .use(TDesignChat)
     .mount('#app')

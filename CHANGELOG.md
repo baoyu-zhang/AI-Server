@@ -10,6 +10,22 @@
 
 ### 新增
 
+- **路由拆分：`/chat` 聊天主场景、`/console/*` 租户管理后台**：
+  - 引入 `vue-router@4`（history 模式）。后端 `server/index.js` 已有 SPA fallback，
+    `/console/members` 这类深链刷新不会 404，后端零改动。
+  - 原 3036 行 `App.vue` 瘦身为壳（登录门 + 401 处理 + `<router-view>`）；
+    聊天整体搬到 `views/ChatView.vue`，面板切换器只留「文档/候选人/记忆」+「控制台」入口。
+  - `views/console/ConsoleLayout.vue` 左侧竖排导航 + 全宽内容区，
+    `usage/keys/webhooks/account/members` 五个现有 Panel 组件原样复用为子路由组件。
+  - `router.beforeEach` 做 admin 守卫（前端隐藏是体验，服务端 `requireAdmin` 才是真闸门）；
+    `currentUser.role` 非 admin 访问 `/console/members` 弹回用量页。
+  - 登录态 `authed` 提到 `api/auth.ts` 共享；聊天运行时状态由 `store/chat.ts` 的
+    `setAuthResetHandler` 注册回调，壳在 401 时调用（管理页没注册也无害）。
+    登出统一回 `/chat`，避免重新登录落在 `/console/members` 后被守卫弹回。
+  - 验证：`npm run build` 通过；隔离实例实测五个路由、深链刷新、admin 守卫、
+    面板打开时跳转、控制台登出与重新登录全绿，浏览器控制台零报错。
+    `test-tenant-rbac.py` 18/18；`test-tenant-invite.py` 20/20（需 `TENANT_INVITE_REQUIRED=1` 实例）。
+
 - **前端布局改版：聊天常驻 + 右侧可切换面板**（`App.vue` / `SidePanel.vue`）：
   - 原来 268px 左侧栏塞 8 个页签，页签溢出要横向滚、表格列被截断、按钮看不见。
     现在导航移到左上角的「面板切换器」，聊天区保持左侧全宽，点某个面板后

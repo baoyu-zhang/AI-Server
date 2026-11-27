@@ -37,6 +37,13 @@ if (!token.value) user.value = null
 
 export const currentUser = user
 
+/**
+ * 登录态：App.vue 壳与各个路由页共用的唯一开关。
+ * 放在这里而不是壳的局部 ref，是因为登出/401 可能发生在任意路由页（管理页也会调接口），
+ * 各处都要能把壳切回登录门。
+ */
+export const authed = ref(Boolean(token.value && user.value))
+
 export function isLoggedIn(): boolean {
   return Boolean(token.value && user.value)
 }
@@ -66,6 +73,7 @@ export async function login(username: string, password: string): Promise<void> {
   if (!res.ok) throw new Error(body.error || `登录失败（${res.status}）`)
   token.value = body.token
   user.value = body.user
+  authed.value = true
   persist()
 }
 
@@ -79,6 +87,7 @@ export async function register(username: string, password: string): Promise<void
   if (!res.ok) throw new Error(body.error || `注册失败（${res.status}）`)
   token.value = body.token
   user.value = body.user
+  authed.value = true
   persist()
 }
 
@@ -95,6 +104,7 @@ export async function logout(): Promise<void> {
 export function clearAuth(): void {
   token.value = null
   user.value = null
+  authed.value = false
   persist()
 }
 

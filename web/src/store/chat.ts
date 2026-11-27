@@ -125,6 +125,19 @@ export const useChatStore = defineStore('chat', {
   }
 })
 
+/**
+ * 登录态变化时清空聊天运行时：chatEngine / 中断状态等都在 ChatView 的局部作用域里，
+ * App.vue 壳（以及将来 /console 下的页面）够不着，所以由 ChatView 挂载时注册回调，
+ * 壳在 401 / 登出时调用。没注册（比如在管理页）时是空操作，无害。
+ */
+let authResetHandler: (() => void) | null = null
+export function setAuthResetHandler(handler: (() => void) | null): void {
+  authResetHandler = handler
+}
+export function resetChatOnAuthChange(): void {
+  authResetHandler?.()
+}
+
 // 开发环境热更新：store 文件改动时原地更新 action
 if (import.meta.hot) {
   import.meta.hot.accept(acceptHMRUpdate(useChatStore, import.meta.hot))
