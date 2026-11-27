@@ -1,10 +1,16 @@
 <template>
   <!-- 未登录：整屏登录门，不挂载任何业务组件（也就不会发出任何未鉴权请求） -->
   <LoginGate v-if="!authed" @authenticated="onAuthenticated" />
-  <!-- 登录后：整体两栏布局：左侧知识库文档栏 + 右侧聊天区 -->
+  <!-- 登录后：聊天区常驻，面板按需从右侧滑出 -->
   <div v-else class="app-shell">
-    <!-- 右上角账号角标：历史会话切换 + 当前用户 + 登出入口 -->
-    <div class="account-badge">
+    <!-- 面板切换器：替代原来挤在 268px 侧栏顶部的 8 个页签 -->
+    <div class="panel-switcher">
+      <button v-for="item in panelOptions" :key="item.value" class="panel-switcher__btn"
+        :class="{ 'panel-switcher__btn--active': activePanel === item.value }"
+        type="button" @click="togglePanel(item.value)">{{ item.label }}</button>
+    </div>
+    <!-- 右上角账号角标：面板打开时左移，避免压在面板上 -->
+    <div class="account-badge" :style="{ right: !isNarrow && activePanel ? '436px' : '16px' }">
       <!-- 会话下拉：标题 + 最新一句/轮次/时间。会话标题固定取首条消息，
            不显示后半段的话，聊了很久的同一会话看起来"像是没出现在列表里" -->
       <t-select class="thread-select" :value="threadSelectValue" :loading="threadsLoading" placeholder="历史会话" size="small"
@@ -31,21 +37,26 @@
       <t-button variant="text" size="small" @click="onLogout">退出</t-button>
     </div>
 
-    <!-- 桌面端：文档 / 候选人侧栏常驻左侧 -->
-    <!-- logout 由账号面板冒泡到 SidePanel 再转到这里，复用完整的登出清理逻辑 -->
-    <SidePanel v-if="!isNarrow" class="app-shell__aside" @ask="onSend" @logout="onLogout" />
+    <!-- 桌面端：面板在右侧，宽 420px，表格不再被 268px 侧栏挤成省略号 -->
+    <aside v-if="!isNarrow && activePanel" class="app-shell__aside">
+      <div class="panel-header">
+        <span class="panel-header__title">{{ panelLabel }}</span>
+        <t-button variant="text" size="small" @click="closePanel">收起</t-button>
+      </div>
+      <SidePanel class="app-shell__panel-body" :active-tab="activePanel" @ask="onSend" @logout="onLogout" />
+    </aside>
 
-    <!-- 窄屏：侧栏收进左侧抽屉 -->
-    <t-drawer v-else v-model:visible="docDrawerVisible" placement="left" size="280px" :header="false"
+    <!-- 窄屏：面板收进右侧抽屉 -->
+    <t-drawer v-else-if="isNarrow" v-model:visible="docDrawerVisible" placement="right" size="420px" :header="false"
       :footer="false" class="doc-drawer">
-      <SidePanel class="app-shell__drawer-panel" @ask="onSend" @logout="onLogout" />
+      <SidePanel v-if="activePanel" :active-tab="activePanel" @ask="onSend" @logout="onLogout" />
     </t-drawer>
 
     <!-- 整个聊天面板容器 -->
     <div class="chat-container">
       <!-- 窄屏顶部栏：打开文档抽屉 -->
       <div v-if="isNarrow" class="chat-header">
-        <t-button variant="text" shape="square" title="知识库文档" @click="docDrawerVisible = true">
+        <t-button variant="text" shape="square" title="知识库文档" @click="togglePanel('docs')">
           <MenuIcon />
         </t-button>
         <span class="chat-header__title">{{ branding.shortName || branding.productName }}</span>
@@ -282,7 +293,7 @@
 import { ref, computed, reactive, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { useMediaQuery } from '@vueuse/core'
 // 第二阶段：品牌单例。窄屏顶栏不再写死「知识库助手」，改由数据卷里的 branding.json 决定
-import { branding } from './config/branding'
+import { branding, term } from './config/branding'
 // 引入聊天 store（管理消息列表、loading 状态等）
 import { useChatStore, USER_META, ASSISTANT_META, isPlanState } from './store/chat'
 // AG-UI 事件里的消息 / 中断类型（真正的请求由 chatEngine 发出）
@@ -317,9 +328,43 @@ type SenderFile = TdAttachmentItem & {
   kind?: 'doc' | 'image'
 }
 
-// 窄屏判定：≤900px 时文档栏改为抽屉
+// 窄屏判定：≤900px 时面板改为右侧抽屉
 const isNarrow = useMediaQuery('(max-width: 900px)')
 const docDrawerVisible = ref(false)
+
+/**
+ * 布局改版：原来 8 个页签挤在 268px 侧栏里，表头被截断、按钮要横向滚动才看得到。
+ * 现在导航放到顶部，聊天区常驻，面板按需从右侧展开（420px 宽）。
+ * 面板选项与 SidePanel 的 t-tab-panel value 一一对应；隐藏项（候选人/管理）沿用原有条件。
+ */
+type PanelValue = 'docs' | 'candidates' | 'usage' | 'keys' | 'webhooks' | 'memory' | 'account' | 'admin'
+const panelOptions = computed(() => {
+  const items: { value: PanelValue; label: string }[] = [{ value: 'docs', label: '文档' }]
+  if (branding.panels.candidates) items.push({ value: 'candidates', label: term('candidate') })
+  items.push(
+    { value: 'usage', label: '用量' },
+    { value: 'keys', label: '密钥' },
+    { value: 'webhooks', label: '通知' },
+    { value: 'memory', label: '记忆' },
+    { value: 'account', label: '账号' }
+  )
+  if (currentUser.value?.role === 'admin') items.push({ value: 'admin', label: '管理' })
+  return items
+})
+const activePanel = ref<PanelValue | null>(null)
+const panelLabel = computed(() => panelOptions.value.find(p => p.value === activePanel.value)?.label || '')
+function togglePanel(value: PanelValue) {
+  activePanel.value = activePanel.value === value ? null : value
+  if (isNarrow.value) docDrawerVisible.value = activePanel.value !== null
+}
+function closePanel() {
+  activePanel.value = null
+  docDrawerVisible.value = false
+}
+// 抽屉被用户直接关掉时同步状态，否则下次点同一按钮会被误判为「再点一次收起」
+watch(docDrawerVisible, visible => {
+  if (!visible) activePanel.value = null
+})
 
 // ========== 登录门 ==========
 // authed 决定整个主界面是否挂载：登出/401 时置 false，所有业务组件随之卸载，
@@ -2253,6 +2298,42 @@ onUnmounted(() => teardownAgentEvents())
   background: var(--td-bg-color-page);
 }
 
+/* 顶部面板切换器：替代原来侧栏里挤不下的 8 个页签 */
+.panel-switcher {
+  position: fixed;
+  top: 10px;
+  left: 16px;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  max-width: calc(100vw - 340px);
+  padding: 3px;
+  overflow-x: auto;
+  background: var(--td-bg-color-container);
+  border: 1px solid var(--td-component-stroke);
+  border-radius: var(--td-radius-medium, 6px);
+}
+.panel-switcher__btn {
+  flex: none;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--td-text-color-secondary);
+  font-size: var(--td-font-size-body-small, 12px);
+  cursor: pointer;
+}
+.panel-switcher__btn:hover {
+  background: var(--td-bg-color-container-hover);
+  color: var(--td-text-color-primary);
+}
+.panel-switcher__btn--active,
+.panel-switcher__btn--active:hover {
+  background: var(--td-brand-color-light);
+  color: var(--td-brand-color);
+}
+
 /* 右上角账号角标：登录用户的唯一可见标识与登出入口 */
 .account-badge {
   position: fixed;
@@ -2280,9 +2361,30 @@ onUnmounted(() => teardownAgentEvents())
 }
 
 .app-shell__aside {
-  width: 268px;
+  order: 2; /* 模板在聊天区之前，但视觉上要从右侧展开 */
+  width: 420px;
   flex: none;
-  border-right: 1px solid var(--td-component-stroke);
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--td-component-stroke);
+  background: var(--td-bg-color-container);
+}
+.panel-header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--td-component-stroke);
+}
+.panel-header__title {
+  font-size: var(--td-font-size-title-small, 14px);
+  font-weight: 600;
+  color: var(--td-text-color-primary);
+}
+.app-shell__panel-body {
+  flex: 1;
+  min-height: 0;
 }
 
 /* 抽屉里的文档面板去掉默认内边距（抽屉被 teleport 到 body，需用全局选择器） */
@@ -2307,6 +2409,7 @@ onUnmounted(() => teardownAgentEvents())
 
 /* 聊天面板整体容器：在右侧区域内居中、纵向排列 */
 .chat-container {
+  order: 1;
   flex: 1;
   min-width: 0;
   max-width: 900px;

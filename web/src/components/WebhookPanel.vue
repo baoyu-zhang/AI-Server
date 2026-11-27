@@ -6,6 +6,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { MessagePlugin } from 'tdesign-vue-next'
+import type { PrimaryTableCol } from 'tdesign-vue-next'
 import { authHeaders, clearAuth } from '../api/auth'
 
 // 统一请求封装（与 DocPanel/KeyPanel 同一套约定）：带鉴权；401 清登录态；非 2xx 抛后端文案
@@ -40,6 +41,14 @@ const creating = ref(false)
 // 注册成功返回的 secret：只展示一次，关弹层即丢弃
 const freshSecret = ref('')
 const freshWebhookUrl = ref('') // 弹层里同时回显注册的地址，方便核对
+
+/** TDesign 表格只认 columns 属性，<t-column> 是 Element Plus 写法，列会全部丢失 */
+const columns: PrimaryTableCol<WebhookRow>[] = [
+  { colKey: 'url', title: '接收地址', cell: 'urlCell' },
+  { colKey: 'op', title: '操作', width: 70, cell: 'opCell' },
+  { colKey: 'events', title: '订阅事件', width: 180, cell: 'eventsCell' },
+  { colKey: 'createdAt', title: '注册时间', width: 130, cell: 'createdCell' }
+]
 
 function fmt(ts: number | null): string {
   return ts ? new Date(ts).toLocaleString() : '—'
@@ -133,27 +142,20 @@ defineExpose({ load })
       </template>
     </t-alert>
 
-    <t-table :data="rows" :loading="loading" row-key="id" size="small" :bordered="false">
+    <t-table :data="rows" :columns="columns" :loading="loading" row-key="id" size="small" :bordered="false"
+      :scroll="{ x: 560 }">
       <template #empty><span class="wh-panel__empty">还没有 Webhook，注册一个接收地址</span></template>
-      <t-column col-key="url" title="接收地址">
-        <template #cell="{ row }"><span class="wh-panel__url" :title="row.url">{{ row.url }}</span></template>
-      </t-column>
-      <t-column col-key="events" title="订阅事件" :width="200">
-        <template #cell="{ row }">
-          <!-- 后端存 JSON 字符串，展示时解析；解析失败兜底显示原文，不让一个脏数据炸掉整页 -->
-          {{ (() => { try { return (JSON.parse(row.events) as string[]).join('、') } catch { return row.events } })() }}
-        </template>
-      </t-column>
-      <t-column col-key="createdAt" title="注册时间" :width="170">
-        <template #cell="{ row }">{{ fmt(row.createdAt) }}</template>
-      </t-column>
-      <t-column col-key="op" title="操作" :width="70">
-        <template #cell="{ row }">
-          <t-popconfirm content="删除后不再收到通知，确认？" @confirm="remove(row)">
-            <t-link theme="danger" hover="color">删除</t-link>
-          </t-popconfirm>
-        </template>
-      </t-column>
+      <template #urlCell="{ row }"><span class="wh-panel__url" :title="row.url">{{ row.url }}</span></template>
+      <template #eventsCell="{ row }">
+        <!-- 后端存 JSON 字符串，展示时解析；解析失败兜底显示原文，不让一个脏数据炸掉整页 -->
+        {{ (() => { try { return (JSON.parse(row.events) as string[]).join('、') } catch { return row.events } })() }}
+      </template>
+      <template #createdCell="{ row }">{{ fmt(row.createdAt) }}</template>
+      <template #opCell="{ row }">
+        <t-popconfirm content="删除后不再收到通知，确认？" @confirm="remove(row)">
+          <t-link theme="danger" hover="color">删除</t-link>
+        </t-popconfirm>
+      </template>
     </t-table>
 
     <!-- secret 展示弹层：唯一一次 -->

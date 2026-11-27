@@ -68,13 +68,13 @@ const adminCount = computed(() => users.value.filter(u => u.role === 'admin').le
  */
 const userColumns: PrimaryTableCol<AdminUserRow>[] = [
   { colKey: 'username', title: '用户名', width: 100, fixed: 'left' },
+  // 面板宽 420px：把「角色 + 提权按钮」放前面，打开就能看到，不用横向滚动
+  { colKey: 'role', title: '角色', width: 64, cell: 'roleCell' },
+  { colKey: 'op', title: '操作', width: 100, cell: 'opCell' },
   { colKey: 'createdAt', title: '注册时间', width: 150, cell: 'createdAtCell' },
   { colKey: 'runs', title: '轮次', width: 70, align: 'right' },
   { colKey: 'totalTokens', title: 'token', width: 90, align: 'right' },
-  { colKey: 'disabled', title: '状态', width: 72, cell: 'statusCell' },
-  // 角色挨着操作列：侧栏只有 268px，滚到最右时用户名（固定）+ 角色 + 提权按钮能同屏
-  { colKey: 'role', title: '角色', width: 64, cell: 'roleCell' },
-  { colKey: 'op', title: '操作', width: 100, cell: 'opCell' }
+  { colKey: 'disabled', title: '状态', width: 72, cell: 'statusCell' }
 ]
 const usageColumns: PrimaryTableCol[] = [
   { colKey: 'model', title: '模型', width: 180 },

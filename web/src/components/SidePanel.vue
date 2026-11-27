@@ -44,7 +44,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import DocPanel from './DocPanel.vue'
 import CandidatePanel from './CandidatePanel.vue'
 import UsagePanel from './UsagePanel.vue'
@@ -63,8 +63,22 @@ import { branding, term } from '../config/branding'
 // logout 同理：账号面板不持有 App 的登录态，只把意图冒泡给 App.vue 统一处理。
 const emit = defineEmits<{ ask: [text: string]; logout: [] }>()
 
+/**
+ * 布局改版：页签导航移到 App.vue 顶部的「面板切换器」，这里只负责渲染当前面板。
+ * activeTab 由外部指定；内部 t-tabs 仍保留（provides 内容切换与缓存），但 nav 隐藏，
+ * 否则 268px 窄栏里 8 个页签溢出、还要横向滚动，正是用户吐槽的难看来源。
+ */
+const props = defineProps<{
+  activeTab?: 'docs' | 'candidates' | 'usage' | 'keys' | 'webhooks' | 'memory' | 'account' | 'admin'
+}>()
+
 // tab 的取值必须与上面每个 t-tab-panel 的 value 对应，且互不重复
-const tab = ref<'docs' | 'candidates' | 'usage' | 'keys' | 'webhooks' | 'memory' | 'account' | 'admin'>('docs')
+const tab = ref(props.activeTab || 'docs')
+watch(() => props.activeTab, value => {
+  if (!value) return
+  tab.value = value
+  onTabChange(value) // 外部切换也要刷新，原来只由 nav 的 @change 触发
+})
 const docRef = ref<InstanceType<typeof DocPanel> | null>(null)
 const candRef = ref<InstanceType<typeof CandidatePanel> | null>(null)
 const usageRef = ref<InstanceType<typeof UsagePanel> | null>(null)
@@ -133,9 +147,9 @@ defineExpose({
     flex-direction: column;
   }
 
+  /* 导航已移到 App 顶部切换器：这里只留下内容区，避免窄栏里页签溢出 */
   :deep(.t-tabs__nav) {
-    padding: 0 12px;
-    flex: none;
+    display: none;
   }
 
   :deep(.t-tabs__content) {

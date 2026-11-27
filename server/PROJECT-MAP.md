@@ -270,7 +270,9 @@ header 不受代理影响，本地/生产行为一致。规则和后端 `tenant-
 
 ### 前端租户内 RBAC 管理页（`web/src/components/AdminPanel.vue`）
 
-侧栏「管理」页签只在 `currentUser.role === 'admin'` 时出现（SidePanel.vue 的 `v-if="isAdmin"`）。
+「管理」面板入口只在 `currentUser.role === 'admin'` 时出现（`App.vue` 的 `panelOptions`；
+改造前是 SidePanel.vue 的 `v-if="isAdmin"` 页签）。布局改版后导航移到页面左上角切换器，
+面板从右侧展开，`SidePanel.vue` 只按 `activeTab` 渲染内容。
 成员列表、角色标签、停用/启用早已存在，本轮补上「提权 / 降权」：
 `PATCH /api/admin/users/:id/role`，二次确认后重拉列表。
 前端先算当前租户的 `adminCount`，禁掉「改自己」和「降最后一个 admin」两个按钮，

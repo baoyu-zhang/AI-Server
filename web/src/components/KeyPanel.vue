@@ -9,6 +9,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { MessagePlugin } from 'tdesign-vue-next'
+import type { PrimaryTableCol } from 'tdesign-vue-next'
 import { authHeaders, clearAuth } from '../api/auth'
 
 // 统一请求封装（与 DocPanel 同一套约定）：带鉴权 header；401 清登录态；非 2xx 抛后端错误文案
@@ -43,6 +44,16 @@ const creating = ref(false) // 防连点
 const freshKey = ref('')
 
 // 时间戳 → 本地可读时间；空值显示占位符而不是 'Invalid Date'
+/** TDesign 表格只认 columns 属性，<t-column> 是 Element Plus 写法，列会全部丢失 */
+const columns: PrimaryTableCol<ApiKeyRow>[] = [
+  { colKey: 'name', title: '备注', width: 110, cell: 'nameCell' },
+  { colKey: 'revokedAt', title: '状态', width: 80, cell: 'statusCell' },
+  { colKey: 'op', title: '操作', width: 70, cell: 'opCell' },
+  { colKey: 'keyPrefix', title: '密钥前缀', width: 120, cell: 'prefixCell' },
+  { colKey: 'createdAt', title: '创建时间', width: 130, cell: 'createdCell' },
+  { colKey: 'lastUsedAt', title: '最近使用', width: 130, cell: 'usedCell' }
+]
+
 function fmt(ts: number | null): string {
   return ts ? new Date(ts).toLocaleString() : '—'
 }
@@ -131,34 +142,23 @@ defineExpose({ load })
     </t-alert>
 
     <!-- 列表：时间列直接格式化，状态列用标签区分有效/已吊销/未使用 -->
-    <t-table :data="rows" :loading="loading" row-key="id" size="small" :bordered="false">
+    <t-table :data="rows" :columns="columns" :loading="loading" row-key="id" size="small" :bordered="false"
+      :scroll="{ x: 640 }">
       <template #empty><span class="key-panel__empty">还没有密钥，先签发一把</span></template>
-      <t-column col-key="name" title="备注" :width="140">
-        <template #cell="{ row }">{{ row.name || '（未命名）' }}</template>
-      </t-column>
-      <t-column col-key="keyPrefix" title="密钥前缀" :width="150">
-        <template #cell="{ row }"><code class="key-panel__prefix">{{ row.keyPrefix }}…</code></template>
-      </t-column>
-      <t-column col-key="createdAt" title="创建时间" :width="170">
-        <template #cell="{ row }">{{ fmt(row.createdAt) }}</template>
-      </t-column>
-      <t-column col-key="lastUsedAt" title="最近使用" :width="170">
-        <template #cell="{ row }">{{ fmt(row.lastUsedAt) }}</template>
-      </t-column>
-      <t-column col-key="revokedAt" title="状态" :width="100">
-        <template #cell="{ row }">
-          <t-tag v-if="row.revokedAt" theme="danger" variant="light">已吊销</t-tag>
-          <t-tag v-else-if="!row.lastUsedAt" theme="warning" variant="light">未使用</t-tag>
-          <t-tag v-else theme="success" variant="light">使用中</t-tag>
-        </template>
-      </t-column>
-      <t-column col-key="op" title="操作" :width="90">
-        <template #cell="{ row }">
-          <t-popconfirm content="立即失效且无法恢复，确认吊销？" @confirm="revoke(row)">
-            <t-link theme="danger" hover="color" :disabled="!!row.revokedAt">吊销</t-link>
-          </t-popconfirm>
-        </template>
-      </t-column>
+      <template #nameCell="{ row }">{{ row.name || '（未命名）' }}</template>
+      <template #prefixCell="{ row }"><code class="key-panel__prefix">{{ row.keyPrefix }}…</code></template>
+      <template #createdCell="{ row }">{{ fmt(row.createdAt) }}</template>
+      <template #usedCell="{ row }">{{ fmt(row.lastUsedAt) }}</template>
+      <template #statusCell="{ row }">
+        <t-tag v-if="row.revokedAt" theme="danger" variant="light">已吊销</t-tag>
+        <t-tag v-else-if="!row.lastUsedAt" theme="warning" variant="light">未使用</t-tag>
+        <t-tag v-else theme="success" variant="light">使用中</t-tag>
+      </template>
+      <template #opCell="{ row }">
+        <t-popconfirm content="立即失效且无法恢复，确认吊销？" @confirm="revoke(row)">
+          <t-link theme="danger" hover="color" :disabled="!!row.revokedAt">吊销</t-link>
+        </t-popconfirm>
+      </template>
     </t-table>
 
     <!-- 明文展示弹层：签发成功后唯一能拿到完整 key 的地方 -->
