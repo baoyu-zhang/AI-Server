@@ -43,7 +43,7 @@ const { accountRouter } = require('./account-routes') // P2：账号自助 / 记
 const { deleteDocumentByFileId } = require('./rag-vector') // P2：按文档唯一 id 清理向量片段
 const { getBranding } = require('./branding') // 第二阶段：运行时品牌配置（公开端点，登录页要用）
 const { licenseGate } = require('./license') // 第二阶段：许可状态与可选的到期停用闸门
-const { resolveTenant } = require('./tenant-resolve') // 多租户阶段 2a：把请求绑定到租户库（无租户头→默认库）
+const { resolveTenant, describeTenantMode } = require('./tenant-resolve') // 多租户阶段 2a：把请求绑定到租户库（无租户头→默认库）
 const { router: tenantAdminRouter, requireDefaultTenant } = require('./tenant-admin-routes') // 多租户管理接口（仅默认库 admin）
 
 // ===== RBAC 引导：启动时按环境变量准备管理员账号 =====
@@ -165,7 +165,9 @@ app.get('/api/health', (req, res) => {
     embedding: require('./embedding-pool').getStatus(),
     // 离线体检：vector = 命中本地模型走向量+BM25 混合；bm25 = 未找到模型、已禁用下载，
     // 只用 BM25 关键词检索。运维用 mode 一眼判断客户现场是不是"缺模型降级"状态。
-    retrievalMode: require('./rag-vector').getEmbeddingMode()
+    retrievalMode: require('./rag-vector').getEmbeddingMode(),
+    // 多租户入口配置：生产上线后 curl /api/health 一眼确认 Host 模式和域名白名单是否真的生效
+    tenantMode: describeTenantMode()
   })
 })
 // ===== 会话图片读取（签名 URL，不走 Authorization 头）=====
@@ -2681,6 +2683,11 @@ app.use((err, req, res, next) => {
 const server = app.listen(PORT, () => { // 启动 HTTP 服务并监听端口
   markReady() // P1：listen 成功后健康检查才返回 200，关停时再置回 503
   log.info(`服务启动 http://localhost:${PORT}`, { port: PORT, node: process.version })
+  const tenantMode = describeTenantMode()
+  log.info(`[tenant] 入口模式：${tenantMode.entry}`, tenantMode)
+  if (process.env.NODE_ENV === 'production' && tenantMode.hostMode && !tenantMode.baseDomain) {
+    log.warn('[tenant] TENANT_HOST_MODE=1 但未设 TENANT_BASE_DOMAIN：任意 Host 头都能选租户，生产务必设置域名白名单')
+  }
   // 离线体检：启动时就明确当前检索模式，避免"上线后第一次检索才发现没模型"的现场排障。
   // 这是三层方案的第③层——自检结果同时进 /api/health 的 retrievalMode 字段。
   log.info('[embedding] 检索模式：' + require('./rag-vector').describeEmbeddingMode())

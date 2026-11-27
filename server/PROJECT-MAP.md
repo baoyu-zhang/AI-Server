@@ -19,7 +19,7 @@
 |---|---|---|
 | `index.js` | 2580 | 唯一入口：Express 挂载顺序、全部路由、AG-UI 协议适配、工具定义 |
 | `security.js` | 136 | 生产配置硬校验、CORS、安全响应头、请求体限制（最先挂） |
-| `auth.js` | 310 | session + API Key 双凭证、登录/注册/登出、登录失败限流、**身份发布到异步上下文**；租户首注册用户原子提升为 admin（first-user-wins） |
+| `auth.js` | 310 | session + API Key 双凭证、登录/注册/登出、登录失败限流、**身份发布到异步上下文**；租户首注册用户原子提升为 admin（first-user-wins）；租户注册邀请码闸门 + 猜码限流 |
 | `runtime.js` | 175 | 请求上下文（AsyncLocalStorage）、就绪状态、优雅退出 |
 | `embedding-pool.js` | 245 | embedding worker 线程池：生命周期、任务分发、崩溃恢复、**空闲自毁** |
 | `embedding-worker.js` | 175 | worker 线程本体：跑本地 embedding 推理，不占主线程 |
@@ -61,9 +61,9 @@
 | 文件 | 行数 | 一句话职责 |
 |---|---|---|
 | `db.js` | 395 | node:sqlite + WAL + 外键 + `PRAGMA user_version` v6 版本化迁移；**多租户路由代理**：按 ALS 里的 tenantId 把 `prepare/exec` 转发到对应租户库，默认租户走原 `app.db` |
-| `tenant.js` | 新 | 租户注册表（`data/tenants.json` 原子写）+ 上下文读写 + `runWithTenant()` |
-| `tenant-resolve.js` | 新 | 阶段 2 HTTP 租户解析：`X-Tenant-Id` 头 / Host 子域名 → ALS 上下文；无标识走默认库；排除 IPv4/IPv6 字面量（否则 127.0.0.1 会误判成租户 127） |
-| `tenant-admin-routes.js` | 新 | 租户管理接口（注册/列表/停用），仅默认库 session admin 可调用 |
+| `tenant.js` | 新 | 租户注册表（`data/tenants.json` 原子写）+ 上下文读写 + `runWithTenant()`；邀请码 scrypt 哈希存储/校验/轮换，对外只暴露 `hasInvite` |
+| `tenant-resolve.js` | 新 | 阶段 2 HTTP 租户解析：`X-Tenant-Id` 头 / Host 子域名 → ALS 上下文；无标识走默认库；排除 IPv4/IPv6 字面量（否则 127.0.0.1 会误判成租户 127）；`TENANT_BASE_DOMAIN` 生产域名白名单 + `describeTenantMode()` |
+| `tenant-admin-routes.js` | 新 | 租户管理接口（注册/列表/停用/邀请码轮换），仅默认库 session admin 可调用 |
 | `threads-store.js` | 224 | 会话线程与运行快照（threads / thread_runs） |
 | `image-store.js` | 154 | 聊天图片落库 + HMAC 签名 URL（chat_images 表） |
 | `usage-store.js` | 59 | 模型用量记账（model_usage 表） |
@@ -275,6 +275,15 @@ header 不受代理影响，本地/生产行为一致。规则和后端 `tenant-
 admin 列本租户用户/提权/降权/停用、防自锁（不能改自己、角色白名单）、
 跨租户 token 401、普通用户 403、租户 admin 不能碰平台租户表。
 租户名带 uuid 后缀，不污染正式库。
+
+### `test-tenant-invite.py`（邀请码防抢注端到端测试，20 条）
+
+需先起服务（自动发码用例要求服务带 `TENANT_INVITE_REQUIRED=1`）：
+`BASE_URL=http://127.0.0.1:3199 ADMIN_USERNAME=admin ADMIN_PASSWORD=<强口令> python3 server/test-tenant-invite.py`。
+验证创建时显式/自动发码、列表不泄漏 `inviteHash`、无码与错码 403、正确码首用户 admin、
+轮换后旧码失效、清除后恢复开放、连续错码 429、默认租户零回归。
+生产域名白名单另用 `TENANT_HOST_MODE=1 TENANT_BASE_DOMAIN=example.com` 实例验证：
+`acme.example.com` 进 acme 库、`acme.evil.com` 落默认库。
 
 ### `test-batch-upload.py`（批量上传集成测试，11 条）
 

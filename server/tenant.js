@@ -25,6 +25,7 @@
  */
 const path = require('node:path')
 const fs = require('node:fs')
+const crypto = require('node:crypto')
 const { PATHS } = require('./paths')
 
 const DEFAULT_TENANT = 'default'
@@ -35,6 +36,46 @@ const TENANT_DB_ROOT = path.join(PATHS.DATA_DIR, 'tenants')
 
 /** 租户 id 白名单：只允许小写字母/数字/中划线，长度 2-48。挡住路径穿越和 SQL 注入。 */
 const TENANT_ID_RE = /^[a-z0-9][a-z0-9-]{1,47}$/
+
+// ===== 邀请码：防「首个注册者自动当 admin」被抢注 =====
+// first-user-wins 解决了「租户 admin 从哪来」，但谁先注册谁是老板这件事在公网很危险。
+// 给租户配一个邀请码，只有拿到码的人才能完成首次（及后续）注册。
+// 存 scrypt 哈希而不是明文：tenants.json 可能被运维 cat、被备份下载，不能裸放密码。
+const INVITE_KEYLEN = 32
+const INVITE_MIN_LEN = 8
+const INVITE_MAX_LEN = 128
+
+function hashInvite(code) {
+  const salt = crypto.randomBytes(16).toString('hex')
+  const hash = crypto.scryptSync(String(code), salt, INVITE_KEYLEN).toString('hex')
+  return `scrypt$${salt}$${hash}`
+}
+
+function verifyInvite(code, stored) {
+  if (typeof stored !== 'string' || !stored.startsWith('scrypt$')) return false
+  if (typeof code !== 'string') return false
+  const [, salt, hex] = stored.split('$')
+  if (!salt || !hex) return false
+  const expected = Buffer.from(hex, 'hex')
+  const actual = crypto.scryptSync(code, salt, expected.length)
+  // 长度不等时 timingSafeEqual 会抛错，自己挡掉；用恒定时间比较避免逐位猜码
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual)
+}
+
+/** 对外可见的租户记录：绝不把 inviteHash 泄漏给列表/管理接口，只给 hasInvite 标志。 */
+function publicTenant(record) {
+  if (!record) return null
+  const { inviteHash, ...rest } = record
+  return { ...rest, hasInvite: Boolean(inviteHash) }
+}
+
+function assertInviteCode(code) {
+  const value = String(code ?? '').trim()
+  if (value && (value.length < INVITE_MIN_LEN || value.length > INVITE_MAX_LEN)) {
+    throw new Error(`邀请码长度需为 ${INVITE_MIN_LEN}~${INVITE_MAX_LEN} 位`)
+  }
+  return value
+}
 
 function readRegistry() {
   try {
@@ -81,27 +122,54 @@ function getTenantId() {
   }
 }
 
-/** 列出租户（只读快照，调用方不要改返回值） */
+/** 列出租户（只读快照，调用方不要改返回值；inviteHash 已被脱敏） */
 function listTenants() {
-  return readRegistry().tenants.map(t => ({ ...t }))
+  return readRegistry().tenants.map(publicTenant)
 }
 
-/** 取单个租户 */
+/** 取单个租户（脱敏版；校验邀请码请用 verifyTenantInvite） */
 function getTenant(id) {
-  return readRegistry().tenants.find(t => t.id === id) || null
+  return publicTenant(readRegistry().tenants.find(t => t.id === id) || null)
 }
 
-/** 注册租户。幂等：已存在就返回原记录，不报错 */
-function createTenant({ id, name = '', status = 'active' } = {}) {
+/** 注册租户。幂等：已存在就返回原记录，不报错。inviteCode 非空则开启邀请码门槛。 */
+function createTenant({ id, name = '', status = 'active', inviteCode = '' } = {}) {
   assertTenantId(id)
   if (!['active', 'disabled'].includes(status)) throw new Error('status 只能是 active 或 disabled')
+  const code = assertInviteCode(inviteCode)
   const data = readRegistry()
   const existing = data.tenants.find(t => t.id === id)
-  if (existing) return { ...existing }
+  if (existing) return publicTenant(existing)
   const record = { id, name: String(name), status, createdAt: Date.now() }
+  if (code) record.inviteHash = hashInvite(code)
   data.tenants.push(record)
   writeRegistry(data)
-  return { ...record }
+  return publicTenant(record)
+}
+
+/** 设置 / 轮换 / 清除邀请码。传空字符串或 null 表示清除（恢复开放注册）。 */
+function setTenantInvite(id, inviteCode) {
+  assertTenantId(id)
+  const code = assertInviteCode(inviteCode)
+  const data = readRegistry()
+  const record = data.tenants.find(t => t.id === id)
+  if (!record) throw new Error(`租户不存在：${id}`)
+  if (code) record.inviteHash = hashInvite(code)
+  else delete record.inviteHash
+  writeRegistry(data)
+  return publicTenant(record)
+}
+
+/**
+ * 注册前校验邀请码。
+ * 返回 { required, ok }：required=false 表示这个租户没设码，保持原来的开放注册行为。
+ * 注意这里直接读原始注册表，不能用 getTenant()——那个返回值已经把 inviteHash 脱敏了。
+ */
+function verifyTenantInvite(id, code) {
+  if (!id || id === DEFAULT_TENANT) return { required: false, ok: true }
+  const raw = readRegistry().tenants.find(t => t.id === id)
+  if (!raw || !raw.inviteHash) return { required: false, ok: true }
+  return { required: true, ok: verifyInvite(code, raw.inviteHash) }
 }
 
 /** 停用 / 启用租户。停用后新请求会被挡在门外（阶段 2 接路由时生效） */
@@ -113,7 +181,7 @@ function setTenantStatus(id, status) {
   if (!record) throw new Error(`租户不存在：${id}`)
   record.status = status
   writeRegistry(data)
-  return { ...record }
+  return publicTenant(record)
 }
 
 /**
@@ -147,5 +215,7 @@ module.exports = {
   getTenant,
   createTenant,
   setTenantStatus,
+  setTenantInvite,
+  verifyTenantInvite,
   runWithTenant
 }

@@ -87,7 +87,30 @@
     停用成员），实测 18/18；`verify-auth.mjs` 31/31、`test-tenant-http.py` 17/17、
     阶段 1 的 15/15 全绿。
 
-- **知识库文档批量上传 `/api/upload-docs`**：原 `/api/upload-doc` 只收单文件（`upload.single`），
+- **多租户上线最后一公里（域名白名单 + 邀请码防抢注）**：
+  - `tenant-resolve.js` 新增 `TENANT_BASE_DOMAIN`：生产设置后只接受 `*.yourdomain.com`
+    形式的 Host 子域名，且只允许一级子域名；`acme.evil.com` / `foo.acme.example.com` 一律不解析。
+    不设时保持原有「任意域名第一段」行为，本地开发与既有测试零回归。
+    `describeTenantMode()` 同时进启动日志和 `/api/health.tenantMode`，上线后一眼确认开关是否真的生效；
+    生产开了 Host 模式但没设白名单会打显式告警。
+  - **邀请码防 first-user-wins 被抢注**：租户是「第一个注册的人当 admin」，公网环境谁先注册谁就是
+    老板，光有分库不够。`tenant.js` 新增邀请码 scrypt 哈希存储、恒定时间校验、轮换/清除；
+    `publicTenant()` 对外只暴露 `hasInvite`，列表与管理接口都拿不到哈希。
+    `POST /api/admin/tenants` 可显式传 `inviteCode`；设 `TENANT_INVITE_REQUIRED=1` 时自动生成一个
+    随机码（默认关闭，保持原有开放注册行为）。明文只在创建/轮换响应里出现一次。
+    `PATCH /api/admin/tenants/:id/invite` 换码或传空清除。
+  - `auth.js` 注册时对设了邀请码的租户强制校验（支持 body `inviteCode` / header `X-Tenant-Invite`），
+    不带码和带错码都返回同一句 `403 inviteRequired:true`，不泄露哪一半猜对；
+    同 IP+租户连续猜错 10 次/10 分钟返回 429。默认租户完全不走这条闸门。
+  - 验证：`server/test-tenant-invite.py` 20/20（无码/错码拒绝、正确码首用户 admin、
+    轮换后旧码失效、清除后开放、自动发码、爆破 429、默认租户零回归）；
+    `TENANT_BASE_DOMAIN=example.com` 实测 `acme.example.com → acme 租户 admin`、
+    `acme.evil.com → 默认租户 user`；回归 `test-tenant-http.py` 17/17、
+    `test-tenant-rbac.py` 18/18、`test-tenant-isolation.cjs` 15/15、`verify-auth.mjs` 31/31 全绿。
+  - 边界：邀请码防抢注，不等于域名所有权证明；生产开通流程仍需人工核验客户对域名的控制权。
+
+- **知识库文档批量上传 `/api/upload-docs`**：
+原 `/api/upload-doc` 只收单文件（`upload.single`），
   资料多时只能一个个传。新增批量端点：`batchUpload.array('files', 20)` 一次收多个（单文件仍 20MB、
   单次最多 20 个），前端 `DocPanel.vue` 上传控件加 `multiple` 并展示逐文件成功/失败报告。
   - **部分成功语义**：逐文件串行 `await` 调共享函数 `ingestOneDocument()`（解析→脱敏→切块→

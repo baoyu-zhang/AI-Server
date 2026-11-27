@@ -15,6 +15,7 @@
 const crypto = require('node:crypto')
 const express = require('express')
 const db = require('./db')
+const tenant = require('./tenant')
 const { log } = require('./logger')
 const { recordAudit } = require('./audit')
 
@@ -26,6 +27,35 @@ const LOGIN_MAX_FAILS = Number(process.env.LOGIN_MAX_FAILS || 5) // 同 IP+用�
 const LOGIN_LOCK_MS = Number(process.env.LOGIN_LOCK_MS || 15 * 60 * 1000) // 锁多久
 const LOGIN_WINDOW_MS = Number(process.env.LOGIN_WINDOW_MS || 15 * 60 * 1000) // 失败计数多久自动清零（防止偶发错密码永久累积）
 const REGISTER_MAX_PER_HOUR = Number(process.env.REGISTER_MAX_PER_HOUR || 60) // 同 IP 每小时注册上限（对外部署建议调成 5~10）
+
+// 邀请码爆破保护：同 IP + 租户连续猜错 10 次 / 10 分钟内拒绝。
+// 不持久化：重启即清零，避免把「手滑输错几次」变成长期封禁。
+const INVITE_MAX_FAILS = Number(process.env.INVITE_MAX_FAILS || 10)
+const INVITE_WINDOW_MS = Number(process.env.INVITE_WINDOW_MS || 10 * 60 * 1000)
+const inviteFails = new Map()
+function inviteFailKey(req) {
+  return `${req.ip || 'unknown'}|${req.tenantId || 'default'}`
+}
+function inviteAttempts(req) {
+  const key = inviteFailKey(req)
+  const now = Date.now()
+  const recent = (inviteFails.get(key) || []).filter(t => now - t < INVITE_WINDOW_MS)
+  if (recent.length) inviteFails.set(key, recent)
+  else inviteFails.delete(key)
+  return recent
+}
+function inviteBlocked(req) {
+  return inviteAttempts(req).length >= INVITE_MAX_FAILS
+}
+function noteInviteFail(req) {
+  const key = inviteFailKey(req)
+  const list = inviteFails.get(key) || []
+  list.push(Date.now())
+  inviteFails.set(key, list)
+}
+function clearInviteFails(req) {
+  inviteFails.delete(inviteFailKey(req))
+}
 
 /**
  * 生成密码哈希。
@@ -281,6 +311,29 @@ authRouter.post('/register', (req, res) => {
   if (password.length < 6) {
     return res.status(400).json({ error: '密码至少 6 位' })
   }
+
+  // ===== 邀请码闸门：只对非默认租户生效，默认租户零回归 =====
+  // 分库后新租户靠「首个注册者当 admin」启动，公网环境谁先注册谁就是老板。
+  // 平台管理员创建租户时可以设置邀请码；设了之后所有人都必须带码才能注册。
+  const isTenant = Boolean(req.tenantId && req.tenantId !== 'default')
+  if (isTenant) {
+    if (inviteBlocked(req)) {
+      log.warn('[auth] 邀请码尝试过于频繁', { ip: req.ip, tenant: req.tenantId })
+      return res.status(429).json({ error: `邀请码尝试过于频繁，请 ${Math.ceil(INVITE_WINDOW_MS / 60000)} 分钟后再试` })
+    }
+    const inviteCode = req.body?.inviteCode || req.headers['x-tenant-invite']
+    const invite = tenant.verifyTenantInvite(req.tenantId, inviteCode)
+    if (invite.required && !invite.ok) {
+      noteInviteFail(req)
+      recordAudit({
+        actor: username, action: 'auth.register_invite_rejected', target: req.tenantId, ip: req.ip,
+        detail: { tenant: req.tenantId }
+      })
+      // 不区分「没带码」和「码错了」，避免告诉攻击者哪一半猜对了
+      return res.status(403).json({ error: '该租户需要邀请码，请向管理员索取', inviteRequired: true })
+    }
+  }
+
   // 校验用户名是否已被占用
   const exists = db.prepare('SELECT id FROM users WHERE username = ?').get(username)
   if (exists) return res.status(409).json({ error: '用户名已被占用' })
@@ -298,7 +351,6 @@ authRouter.post('/register', (req, res) => {
   // 并发安全：用单条 INSERT ... SELECT CASE 原子判断，而不是先 COUNT 再 INSERT。
   // 两个请求同时注册时，SQLite 串行化写，只有第一条看到 users 为空 → 只有一个 admin。
   // 首条语句里的 COUNT 子查询读的是同一快照，不会出现两个 admin。
-  const isTenant = req.tenantId && req.tenantId !== 'default'
   let role = 'user'
   if (isTenant) {
     db.prepare(`INSERT INTO users (id, username, password_hash, role, created_at)
@@ -311,6 +363,7 @@ authRouter.post('/register', (req, res) => {
   }
     //注册成功之后才将这个IP的这次请求的时间戳添加到Map中
   registerHits.get(req.ip || 'unknown')?.push(Date.now())
+  if (isTenant) clearInviteFails(req)
   // 记录注册事件，用于统计（租户首用户的 role=admin 也进审计，便于追溯谁是先驱管理员）
   recordAudit({ userId: id, actor: username, action: 'auth.register', target: username, ip: req.ip, detail: { role, tenant: req.tenantId || 'default' } })
   //注册成功并签发凭证

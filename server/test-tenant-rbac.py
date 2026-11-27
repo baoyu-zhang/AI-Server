@@ -66,9 +66,10 @@ def login(tenant, username, password='Test123456'):
 
 
 def main():
-    # 平台默认库 admin：注册租户
+    # 平台默认库 admin：注册租户（口令从环境变量读，跟隔离实例配置保持一致）
     code, body = call('POST', '/api/auth/login',
-                      body={'username': 'admin', 'password': '123456'})
+                      body={'username': os.environ.get('ADMIN_USERNAME', 'admin'),
+                            'password': os.environ.get('ADMIN_PASSWORD', '123456')})
     if code != 200:
         print(f'默认库 admin 登录失败（HTTP {code}），无法继续')
         sys.exit(2)

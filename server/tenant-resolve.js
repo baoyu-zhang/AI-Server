@@ -27,12 +27,18 @@ const tenant = require('./tenant')
 const runtime = require('./runtime')
 
 const HOST_MODE = process.env.TENANT_HOST_MODE === '1'
+// 生产建议设置：只接受 *.BASE_DOMAIN 的 Host 作为租户入口。
+// 不设时沿用老行为（任何域名的第一段都当租户），本地开发/既有测试零回归；
+// 但公网部署不设等于「任意 Host 头都能选租户」，必须配合 TENANT_HOST_MODE 一起配。
+const BASE_DOMAIN = String(process.env.TENANT_BASE_DOMAIN || '')
+  .trim().toLowerCase().replace(/^\.+|\.+$/g, '')
 // 保留的主机名前缀：这些不是租户，不能解析，否则 www/api 会变成奇怪的租户
 const RESERVED_HOSTS = new Set(['www', 'api', 'app', 'admin', 'localhost', 'test', 'static'])
 
 /**
  * 从 Host 里取子域名。只取第一段，且必须是保留字之外的合法租户 id。
  * acme.example.com → acme；example.com / localhost:3000 → null。
+ * 设了 TENANT_BASE_DOMAIN 时只认 *.base.domain（且只允许一级子域名）。
  */
 function tenantFromHost(host) {
   if (!host) return null
@@ -42,11 +48,29 @@ function tenantFromHost(host) {
   // IPv4 不是域名：127.0.0.1 会被切成 ['127','0','0','1']，
   // 第一段 '127' 恰好合法 → 误判成租户 127 → 404。
   if (/^\d+\.\d+\.\d+\.\d+$/.test(hostname)) return null
-  const parts = hostname.split('.')
-  if (parts.length < 3) return null // 没有子域名（example.com / localhost）
-  const sub = parts[0]
+
+  let sub
+  if (BASE_DOMAIN) {
+    const suffix = '.' + BASE_DOMAIN
+    if (!hostname.endsWith(suffix)) return null
+    sub = hostname.slice(0, -suffix.length)
+    if (!sub || sub.includes('.')) return null // 只接受一级子域名
+  } else {
+    const parts = hostname.split('.')
+    if (parts.length < 3) return null // 没有子域名（example.com / localhost）
+    sub = parts[0]
+  }
   if (RESERVED_HOSTS.has(sub)) return null
   return tenant.TENANT_ID_RE.test(sub) ? sub : null
+}
+
+/** 给启动日志和 /api/health 用：当前租户入口配置，便于运维一眼确认「生产是否真的锁了域名」。 */
+function describeTenantMode() {
+  return {
+    hostMode: HOST_MODE,
+    baseDomain: BASE_DOMAIN || null,
+    entry: HOST_MODE ? (BASE_DOMAIN ? `host:*.${BASE_DOMAIN}` : 'host:any-domain') : 'header-only'
+  }
 }
 
 /**
@@ -93,4 +117,4 @@ function currentTenantId(req) {
   return req?.tenantId || tenant.DEFAULT_TENANT
 }
 
-module.exports = { resolveTenant, tenantFromHost, currentTenantId, HOST_MODE }
+module.exports = { resolveTenant, tenantFromHost, currentTenantId, describeTenantMode, HOST_MODE, BASE_DOMAIN }

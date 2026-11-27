@@ -203,7 +203,47 @@ IMAGE_SIGN_SECRET=<openssl rand -hex 32 生成>
 - 弱口令会被 `security.js` 的启动自检拦下（进程直接退出，日志里有中文原因），这是故意的。
 - `NODE_ENV` / `LOG_TO_FILE` / `HF_ENDPOINT` 已写进 Dockerfile，不必重复填。
 - 可选：`WARMUP_EMBEDDING=1`（后台预热模型，第一个用户不用等）、`OPS_ALERT_WEBHOOK`（错误阈值告警）、`IMAGE_SIGN_TTL_DAYS`（图片链接有效期，会让历史图片过期，慎开）。
-- 可选：`TENANT_HOST_MODE=1`（多租户子域名入口）。开启后 `acme.yourdomain.com` 自动进 Acme 的租户库，不用登录页选租户。前提：DNS 把 `*.yourdomain.com` 泛解析到这个服务，并用默认库 admin 调 `/api/admin/tenants` 注册租户 `acme`。不开也能用——前端会显式带 `X-Tenant-Id` 头，两种方式都指向同一个租户库。
+- 可选：多租户相关变量见下面 4.1；单机部署全部留空即可。
+
+### 4.1 多租户上线（DNS + 域名白名单 + 邀请码）
+
+只有要对外卖 SaaS 时才做这一步。三个开关缺一个都会留下明显缺口：
+
+| 项 | 值 | 不配的后果 |
+|---|---|---|
+| DNS | `*.yourdomain.com` 泛解析（CNAME/A 记录）到本服务 | 子域名打不开，只能靠前端 `X-Tenant-Id` 头进租户 |
+| `TENANT_HOST_MODE` | `1` | 后端不认 Host 子域名，只认 header |
+| `TENANT_BASE_DOMAIN` | `yourdomain.com`（不带 `*.`） | 任意 Host 头第一段都会被当租户 ID；公网等于把租户选择权交给请求方 |
+| `TENANT_INVITE_REQUIRED` | `1` | 创建租户时不会自动发邀请码，谁先注册谁就是该租户 admin |
+
+步骤：
+
+1. DNS 控制台加一条泛解析：`*.yourdomain.com → Railway 域名`。
+   TLS 证书由 Railway 签发；泛域名证书要不要额外操作以面板提示为准。
+2. Variables 填上面后三项，`TENANT_HOST_MODE=1` + `TENANT_BASE_DOMAIN=yourdomain.com` +
+   `TENANT_INVITE_REQUIRED=1`，重新 Deploy。
+3. 用默认库 admin 调 `POST /api/admin/tenants` 注册租户，**当场保存响应里的 `inviteCode`**：
+   ```bash
+   curl -s -X POST https://api.yourdomain.com/api/admin/tenants \
+     -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+     -d '{"id":"acme","name":"Acme"}'
+   # 返回 {"ok":true,"tenant":{"id":"acme","hasInvite":true,...},"inviteCode":"xxxx"}
+   ```
+   邀请码只明文出现这一次；注册表里只存 scrypt 哈希，列表接口也看不到。
+4. 客户访问 `https://acme.yourdomain.com`，用管理员给的邀请码注册第一个账号 → 该账号成为租户 admin；
+   后续成员注册同样要带码。要关掉门槛时由平台 admin 调
+   `PATCH /api/admin/tenants/acme/invite`，body 传 `{"inviteCode":""}`；
+   要换码就传新码，旧码立即失效。
+5. 验证入口配置真的生效：
+   ```bash
+   curl -s https://api.yourdomain.com/api/health | python3 -m json.tool
+   # tenantMode 应为 {"hostMode":true,"baseDomain":"yourdomain.com","entry":"host:*.yourdomain.com"}
+   ```
+   生产日志里若出现 `[tenant] TENANT_HOST_MODE=1 但未设 TENANT_BASE_DOMAIN`，说明第 2 步漏了，别上线。
+
+> 邀请码防的是「抢注」，不是「域名所有权证明」。若客户要求更强的租户归属校验，
+> 还需要在开通流程里人工核验他们对 `yourdomain.com` 的控制权（DNS TXT / 邮箱），
+> 这一步属于业务流程，代码里只负责拦住无码注册。
 
 ---
 
