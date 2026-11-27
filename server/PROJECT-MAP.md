@@ -9,7 +9,7 @@
 
 ---
 
-## 一、总览（按层分组，共 34 个模块、9601 行）
+## 一、总览（按层分组，共 40 个模块、约 10400 行生产代码）
 
 > 阅读策略：**先纵向（跟着一次请求走），再横向（按层读）**。下面四层从上到下，正好是请求穿过服务的顺序。
 
@@ -19,7 +19,10 @@
 |---|---|---|
 | `index.js` | 2580 | 唯一入口：Express 挂载顺序、全部路由、AG-UI 协议适配、工具定义 |
 | `security.js` | 136 | 生产配置硬校验、CORS、安全响应头、请求体限制（最先挂） |
-| `auth.js` | 272 | session + API Key 双凭证、登录/注册/登出、登录失败限流 |
+| `auth.js` | 310 | session + API Key 双凭证、登录/注册/登出、登录失败限流、**身份发布到异步上下文**；租户首注册用户原子提升为 admin（first-user-wins） |
+| `runtime.js` | 175 | 请求上下文（AsyncLocalStorage）、就绪状态、优雅退出 |
+| `embedding-pool.js` | 245 | embedding worker 线程池：生命周期、任务分发、崩溃恢复、**空闲自毁** |
+| `embedding-worker.js` | 175 | worker 线程本体：跑本地 embedding 推理，不占主线程 |
 | `rate-limit.js` | 63 | 内存滑动窗口限流（按 IP） |
 | `quota.js` | 100 | 按用户每日 Token 配额（DB 计数，不是内存） |
 | `prompt-guard.js` | 99 | 提示注入防护：拦截试图改写 system 指令的输入 |
@@ -49,18 +52,24 @@
 | `score-resume.js` | 450 | 简历×JD 评分（维度+门槛+证据链，独立于协议层可直调） |
 | `weather.js` | 156 | 天气查询（专用 Agent 禁用 keep-alive 根治坏连接复用 + 两次 3.5 秒重试 + 并发去重 + 5 分钟缓存 + 阶段播报 onStage，失败抛中文指引；`npm run test:weather`） |
 | `candidates-store.js` | 254 | 候选人池（cand 字段级增删改查） |
+| `memory-vector.js` | 219 | 记忆向量索引（独立 vectra 目录，与知识库索引物理隔离；写入/删除/检索/对账） |
+| `memory-judge.js` | 251 | LLM 记忆判定：一次调用产出 ADD/UPDATE/NOOP + 规范化内容 + 重要性 + 分类 |
+| `memory-context.js` | 204 | 记忆注入策略：核心记忆全量 + 一般记忆按需检索 + 盖章（异步，故独立于 chat-core） |
 
 ### 第 4 层：数据与状态（落在哪里）
 
 | 文件 | 行数 | 一句话职责 |
 |---|---|---|
-| `db.js` | 277 | node:sqlite 单库 + WAL + 外键 + `PRAGMA user_version` v5 版本化迁移 |
+| `db.js` | 395 | node:sqlite + WAL + 外键 + `PRAGMA user_version` v6 版本化迁移；**多租户路由代理**：按 ALS 里的 tenantId 把 `prepare/exec` 转发到对应租户库，默认租户走原 `app.db` |
+| `tenant.js` | 新 | 租户注册表（`data/tenants.json` 原子写）+ 上下文读写 + `runWithTenant()` |
+| `tenant-resolve.js` | 新 | 阶段 2 HTTP 租户解析：`X-Tenant-Id` 头 / Host 子域名 → ALS 上下文；无标识走默认库；排除 IPv4/IPv6 字面量（否则 127.0.0.1 会误判成租户 127） |
+| `tenant-admin-routes.js` | 新 | 租户管理接口（注册/列表/停用），仅默认库 session admin 可调用 |
 | `threads-store.js` | 224 | 会话线程与运行快照（threads / thread_runs） |
 | `image-store.js` | 154 | 聊天图片落库 + HMAC 签名 URL（chat_images 表） |
 | `usage-store.js` | 59 | 模型用量记账（model_usage 表） |
-| `memory-store.js` | 75 | 用户长期记忆（user_memory 表，前端记忆面板） |
+| `memory-store.js` | 410 | 用户长期记忆的 SQLite 事实来源：CRUD、软取代、衰减、加权淘汰、分类分层 |
 | `audit.js` | 75 | 操作审计（audit_log 表，只追加） |
-| `account-routes.js` | 214 | 账号自助/记忆/会话删除/用户停用路由 |
+| `account-routes.js` | 214 | 账号自助/记忆/会话删除/用户停用/租户内角色管理（`PATCH /api/admin/users/:id/role`，三道防自锁）路由 |
 | `api-keys.js` | 101 | API Key 签发与吊销（外部系统调用用） |
 | `webhook-store.js` | 169 | 事件回推（HMAC-SHA256 签名 + SSRF 防护） |
 | `candidates-store.js` | — | （见第 3 层） |
@@ -229,28 +238,85 @@ node test-agui-protocol.mjs --case=text,rag
 
 > `long_context` 替代了原来的 `test-long-chat.js`。旧脚本打的是已删除的 `/api/chat`，而且只 `console.log` 事件、没有断言，跑完还得人眼判断。现在它读 `.env` 的 `MAX_CONTEXT_TOKENS` 自动算填充轮数（默认上限 6000 时约 9 轮），断言服务端确实下发了 `CUSTOM:trim_notice` 且 `droppedMessages > 0`。
 
+### `test-tenant-http.py`（多租户 HTTP 端到端测试，17 条）
+
+需先起服务：`BASE_URL=http://127.0.0.1:3000 python3 server/test-tenant-http.py`。
+验证默认路径零变化、非法租户拒绝、两租户同名用户 ID 不同（分库硬证据）、跨租户 token 401、
+文档跨租户不可见、管理接口权限闸门。跑完会留下两个 `test-a-*` / `test-b-*` 租户，
+加 `--cleanup` 可自动停用。
+
+### `test-tenant-isolation.cjs`（多租户隔离测试，15 条）
+
+阶段 1 的地基验证：默认库路径零变化、原生连接直读一致、两租户各写各读互不可见、
+`await`/`setTimeout` 后租户不串、作用域结束自动恢复、未注册/停用/路径穿越被拒。
+用 `os.tmpdir()` 独立目录，不碰正式库。命令：`node server/test-tenant-isolation.cjs`。
+
+### 前端子域名租户识别（阶段 3 入口）
+
+`web/src/api/tenant.ts` 从 `location.hostname` 解析租户 ID，前端显式注入 `X-Tenant-Id` 头。
+前端也解析一遍的原因是本地 Vite 代理 `changeOrigin:true` 会改写 Host，后端看不到子域名；
+header 不受代理影响，本地/生产行为一致。规则和后端 `tenant-resolve.js` 对齐（保留字、
+2–48 位合法字符），并排除 IP 字面量（否则 `127.0.0.1` 会被首段 `127` 误判成租户）。
+
+`auth.ts` 的 `authHeaders()` 注入租户头（放在 token 判断之前，保证登录/注册也在正确的库查用户），
+`login`/`register` 已改用它；`auth_tenant` 缓存键在租户切换时清旧 token。
+
+使用方式：
+- **生产**：DNS 泛解析 `*.yourdomain.com` 到服务，开 `TENANT_HOST_MODE=1`，
+  访问 `acme.yourdomain.com` 即可（此时 Host 解析与前端 header 双保险，header 优先）。
+- **本地**：浏览器访问 `http://acme.localhost:8082`（Chrome/Safari 自动解析到 127.0.0.1，
+  无需改 hosts），Vite 代理把 header 透传到后端。
+- 无子域名（裸域名 / localhost / IP）→ 不注入头 → 默认租户，界面与改造前一致。
+
+### `test-tenant-rbac.py`（租户内 RBAC 端到端测试，18 条）
+
+需先起服务：`BASE_URL=http://127.0.0.1:3000 python3 server/test-tenant-rbac.py`。
+验证默认租户零变化、租户首注册用户自动 admin（原子 INSERT 只产生一个）、第二用户 user、
+admin 列本租户用户/提权/降权/停用、防自锁（不能改自己、角色白名单）、
+跨租户 token 401、普通用户 403、租户 admin 不能碰平台租户表。
+租户名带 uuid 后缀，不污染正式库。
+
+### `test-batch-upload.py`（批量上传集成测试，11 条）
+
+**性质**：对跑着的服务发真实 multipart 请求（用 curl 构造，避开 Node fetch + ReadStream 的兼容坑），验证 `/api/upload-docs` 的批量语义。前提：服务已启动。
+
+```bash
+BASE_URL=http://127.0.0.1:3000 \
+TEST_DOCS_DIR=<放测试文件的目录> \
+TEST_UPLOAD_DIR=<服务端 uploads 目录> \
+python3 server/test-batch-upload.py
+```
+
+覆盖：正常批量、部分成功（损坏 docx 夹在中间不影响前后）、格式整批拒绝（400）、超文件数（400）、孤儿文件清理、单文件接口兼容、覆盖幂等。
+
 ---
 
 ## 四、评测工具（`eval/`）
 
 这一组回答的是"改完到底有没有变好 / 有没有弄坏老功能"，而不是"我觉得变好了"。
-共四层，全部**离线可跑**（不调模型、不联网、不需要服务启动）；统一入口 `npm run eval:all`
-一次跑完四层，改完代码最快反馈用 `npm run eval:quick`（只跑业务逻辑层①②）。
+共六层，全部**离线可跑**（不调模型、不联网、不需要服务启动）；统一入口 `npm run eval:all`
+一次跑完六层，改完代码最快反馈用 `npm run eval:quick`（只跑业务逻辑层①②③）。
 
 | 层 | 脚本 | 用法 | 作用 |
 |---|---|---|---|
-| ① 业务逻辑 | `run-behavior.js` + `behavior-golden.json` | `npm run eval:behavior -- <tag>` | 19 条确定性用例：图片挂载（10）+ 计划状态机（9），按声明式 expect 校验，落 `results/behavior-<tag>.json` |
+| ① 业务逻辑 | `run-behavior.js` + `behavior-golden.json` | `npm run eval:behavior -- <tag>` | 32 条确定性用例：图片挂载（10）+ 计划状态机（9）+ 记忆衰减（6）+ 记忆分层（7），按声明式 expect 校验，落 `results/behavior-<tag>.json` |
 | ② 工具降级 | `test-weather.cjs` | `npm run test:weather` | 8 条：超时重试 / 连续失败 / 并发去重 / 缓存 / 阶段播报 / keep-alive 实测 |
-| ③ 检索质量 | `run-eval.js` + `eval-dataset.json` | `npm run eval -- <tag>` | 20 题，hit@1/3/5、MRR、分类统计，落 `results/<tag>.json` |
-| ③ 对照 | `compare.js` | `node eval/compare.js <a> <b>` | 逐题对比两次结果，列出名次变化与"改善/退化"条数 |
-| ③ 语料 | `ingest-corpus.js` | `npm run eval:ingest` / `--list` | 从固定语料重建向量库，保证检索评测语料一致 |
-| ④ 生成式 UI | `web/src/ui/spec.selftest.ts` | `node --experimental-strip-types ...` | 18 条：`normalizeBarChart` 脏数据鲁棒性 |
-| 统一入口 | `eval-all.js` | `npm run eval:all` / `eval:quick` | 串起四层，任一层失败则整体退出码 1 |
+| ③ 记忆存储层 | `test-memory.cjs` | `npm run test:memory` | 68 条：幂等写入 / 长度截断 / 归属校验 / 软取代 / 衰减分档 / 加权淘汰 / 淘汰保护刚写入项 |
+| ④ 检索质量 | `run-eval.js` + `eval-dataset.json` | `npm run eval -- <tag>` | 20 题，hit@1/3/5、MRR、分类统计，落 `results/<tag>.json` |
+| ④ 对照 | `compare.js` | `node eval/compare.js <a> <b>` | 逐题对比两次结果，列出名次变化与"改善/退化"条数 |
+| ④ 语料 | `ingest-corpus.js` | `npm run eval:ingest` / `--list` | 从固定语料重建向量库，保证检索评测语料一致 |
+| ⑤ 生成式 UI | `web/src/ui/spec.selftest.ts` | `node --experimental-strip-types ...` | 18 条：`normalizeBarChart` 脏数据鲁棒性 |
+| ⑥ 记忆端到端 | `test-memory-e2e.cjs` | `npm run test:memory-e2e` | 36 条：写入 → 向量索引 → 检索 → 分层注入 → 盖章 → 软取代 → 淘汰 → 淘汰同步清索引 → **并发回归**（要加载 embedding 模型，故不进 quick） |
+| 统一入口 | `eval-all.js` | `npm run eval:all` / `eval:quick` | 串起六层，任一层失败则整体退出码 1 |
 
 **为什么要分层、且业务层必须确定性**：检索质量用 hit@k/MRR（有排序、有灰度），但图片挂错、
 计划乱跳这类 bug 是"输入确定、输出也该确定"的——用模型去测只会引入随机性，反而测不出回归。
 所以把它们固化成毫秒级断言（`plan-core.js` 抽成纯函数模块，index.js 与评测共用同一份，
 保证"跑的代码"和"测的代码"是同一份，不会漂移）。
+
+**记忆层为什么拆成三层**：存储层是纯同步逻辑（毫秒级）、LLM 判定层必须调模型（花钱、要网络）、
+端到端要加载 embedding 模型（首次几十秒）。三层分开，日常回归跑 ①③ 就够，
+判定层用 `node test-memory-judge.mjs` 单独验（14 条，真实调 DeepSeek）。
 
 **指标定义**
 
@@ -258,13 +324,224 @@ node test-agui-protocol.mjs --case=text,rag
 - **严格口径**：文件名匹配 **且** 片段包含 `expectKeywords` 里**任一**关键词，两个条件都满足才算命中。只用文件名匹配会自我欺骗——文件对了但片段是无关段落，模型照样答不出来。
 - `MRR`：`1/正确排名` 的平均值，衡量"排得有多靠前"，比 hit@k 更细。
 - `文件级 hit@3` 与 `严格 hit@3` 的差值 = "文件找到了但片段没对上"的数量。
-- 行为层用**通过率**（19/19）+ 按分组统计，失败时打印具体断言路径与实际值（如 `steps.0.status 实际 skipped / 期望 done`）。
+- 行为层用**通过率**（32/32）+ 按分组统计，失败时打印具体断言路径与实际值（如 `steps.0.status 实际 skipped / 期望 done`）。
+- 衰减类用例必须**显式传固定基准时间**：`decayFactor` / `memoryScore` 默认用 `Date.now()`，
+  不固定时间的话同一份数据集每次跑结果都可能不一样（这正是第一版用例 8/13 失败的原因）。
 
 **知识点**：检索评测方法（hit@k / MRR / 严格口径）、对照组思维（baseline → cleaned → rrf 三份快照）、
 Golden Set 分层（确定性业务逻辑 vs 概率性检索质量）、单一事实源（纯函数抽出给生产与评测共用）、
-数据治理优先于算法调参。
+数据治理优先于算法调参、评测分层（纯逻辑 / 调模型 / 端到端，按成本与反馈速度分级）。
 
-**解决的问题**：改检索最怕"感觉变好了"。这批数据上就验证过一次：只删掉一篇 21 段同质链接的"磁铁文档"，hit@3 从 80% 涨到 95%，比改任何参数都有效。业务逻辑层则锁住了本轮踩过的全部坑——历史图误挂、纯文本误判视觉、计划自引用、旁支工具乱推进、有正文被判 skipped——以后任何改动一跑就知道老 bug 有没有复活。
+**解决的问题**：改检索最怕"感觉变好了"。这批数据上就验证过一次：只删掉一篇 21 段同质链接的"磁铁文档"，hit@3 从 80% 涨到 95%，比改任何参数都有效。业务逻辑层则锁住了本轮踩过的全部坑——历史图误挂、纯文本误判视觉、计划自引用、旁支工具乱推进、有正文被判 skipped、记忆衰减档位写错——以后任何改动一跑就知道老 bug 有没有复活。
+
+---
+
+## 四之二、跨会话长期记忆（v6 重构）
+
+原来记忆只有 75 行、四个能力做不出来（软取代、重要性淘汰、时效衰减、按需检索）。
+现在拆成四个模块，SQLite 是唯一事实来源，向量索引是可重建的缓存。
+
+| 模块 | 行数 | 职责 |
+|---|---|---|
+| `memory-store.js` | 425 | SQLite 事实来源：CRUD、软取代、衰减计算、加权淘汰（带保护项）、分类分层 |
+| `memory-vector.js` | 520 | 记忆索引：独立 vectra 目录、串行队列、**独立 BM25 倒排 + RRF 混合检索**、对账、自愈 |
+| `memory-judge.js` | 280 | LLM 判定：ADD/UPDATE/NOOP + 规范化内容 + 重要性 + 分类；`extractFacts` 对话事实抽取 |
+| `memory-context.js` | 250 | 注入策略：核心全量 + 一般按需检索 + 盖章 + **query 意图路由** |
+| `memory-write.js` | 180 | 写入统一链路（去重→粗筛→判定→落库→向量→容量）；工具与自动抽取共用 |
+| `memory-auto.js` | 140 | 一轮对话结束后的异步事实抽取（fire-and-forget，不阻塞响应） |
+
+**为什么记忆索引要独立于知识库索引**：知识库检索是 BM25 + 向量混合，BM25 靠"词在整个语料里的
+df/idf"打分。记忆写进同一个索引，"用户""叫""小明"这类高频词的 df 被几十条记忆抬高，
+文档片段的关键词打分被整体压低——不报错，但知识库检索质量下降且极难归因。
+两套索引物理隔离（`PATHS.MEMORY_INDEX_DIR` vs `PATHS.VECTOR_INDEX_DIR`）后互不影响。
+
+**为什么记忆索引必须加串行队列（实测踩过的坑）**：vectra 的 `LocalIndex` **没有任何并发保护**——
+写盘用 `fs.writeFile`（不是"写临时文件 + rename"的原子替换），且用实例字段 `this._update`
+表示"当前更新"，`endUpdate()` 会把它清空。两个写操作重叠时：
+① 两次 `writeFile` 交错 → `index.json` 内容混杂 → `JSON.parse` 抛
+`Unexpected non-whitespace character after JSON`，索引文件损坏；
+② 一个写清空 `_update` 后另一个继续操作 → `TypeError`。
+实测在"批量删除被淘汰记忆"这步当场复现（`Promise.all` 并发删除）。
+损坏后的索引会形成死锁：检索一直失败，而 `reconcileIndex` 也要读索引，读不了就补建不了。
+所以 `memory-vector.js` 给同一索引实例上的**所有**操作（读写都算）排进一条进程内串行队列；
+embedding 计算放在锁外，不占队列。批量删除用 vectra 的 `deleteItems(ids)`（一次写盘）。
+
+**索引损坏自愈与它的可观测性**：`ensureIndexHealthy()` 检测到解析失败就删目录重建。
+注意区分"索引还不存在"（`listItems()` 抛 `Index does not exist`，属正常新建流程）
+与"索引真损坏"。自愈会让功能恢复，但会把病因藏起来，所以额外暴露
+`rebuildCount`（进程内累计自愈次数）——它增长就说明索引被写坏过，正常情况下长期为 0。
+`GET /api/memory` 的索引体检里会带上这个字段。
+
+**为什么记忆检索加了 BM25 + RRF（2026-11-18）**：纯向量对语义偏好很好用，但对**精确标识符**
+无能为力——"工号 A10086""合同编号 HT-2026-001"这类信息的向量会把编号糊掉，召回不到。
+BM25 靠罕见 token 的高 idf 正好兜住这一类。两套算法各有盲区（BM25 对同义改写完全无效），
+所以用 RRF 按名次融合两路。关键约束：**记忆 BM25 的 df/idf 统计必须独立**——
+数据源取 SQLite 的有效记忆（`listActiveMemories`），缓存按 userId 分隔，写操作后调
+`invalidateMemoryBm25()`，绝不复用文档侧的倒排表。只复用无状态的 `tokenize`（中文 bigram）。
+`searchMemories(userId, query, topK, {useBm25})` 的第 4 参由 `memory-context.js` 的意图路由传入：
+query 含数字/英文标识符才开 BM25，纯中文问句只走向量（避免短句语料上 BM25 噪声挤掉相关记忆）。
+开关：`MEMORY_HYBRID_SEARCH=0` 全关，`MEMORY_BM25_ROUTE=0/1/2` 关/按意图/全开。
+
+**为什么抽出 `memory-write.js` 并把 `extractFacts` 接进生产**：原 `remember` 工具的写入链路
+（精确去重→向量粗筛→LLM 判定→落库/软取代→补向量→容量维护）写在 `index.js` 里；
+现在自动抽取也要写记忆，若各写一份必然分叉（一个做软取代一个不做、一个保护新记忆一个把它淘汰掉）。
+所以收敛成 `writeFactWithJudgement()` 一个函数，工具与自动抽取都调它。
+`autoExtractFromRun()` 在一轮对话结束后 fire-and-forget 调 `extractFacts`，再逐条走判定；
+同批次已写入的事实通过 `extraCandidates` 传给后一条判定，避免"偏好简洁"和
+"不喜欢表格希望简洁"两条同义事实各自判 ADD 同时入库（真实 LLM 实测复现过）。
+开关：`MEMORY_AUTO_EXTRACT=0` 关掉自动抽取，回到"只靠模型主动调 remember"的旧行为。
+
+**为什么纯向量阈值做不了语义去重（实测结论）**：用项目自己的 `bge-small-zh-v1.5` 测"一句话事实"，
+真同义组 0.6692~0.9209，不同事实组 0.6598~0.8189，主题相近但事实相反组 0.8090~0.9322——
+**三组区间交叠，不存在可行阈值**。最扎心的一对：「用户周一开会」↔「用户周五开会」= 0.9264
+（事实相反），比真同义的「花生过敏」↔「花生有严重过敏反应」= 0.9209 **还高**。
+原因：极短中文事实句的相似度由"句式模板 + 主题词"决定，不是"语义是否等价"。
+所以流程必须是「向量粗筛 → LLM 判定」，这正是 Mem0 两步法的由来，不是过度设计。
+复跑命令：`npm run eval:probe-memory`。
+
+**为什么衰减不参与淘汰**：`memoryScore = importance × decay` 直接用于淘汰时，
+「用户对花生过敏」（importance 95、300 天没被召回）= 28.5 分，
+「用户今天想喝咖啡」（importance 20、刚用过）= 30 分——重要的记忆被淘汰了。
+根因是把两件事混成一件：Mem0 明确区分 decay（检索时重排，nothing gets removed）
+与 eviction（真删除）。现在淘汰是两级的：先按 importance 降序（硬约束），
+importance 相同才按 `memoryScore`（含衰减）排。
+
+**ADD-only 软取代**：原来规则是"必须先 forget 再 remember"，而 forget 按内容精确匹配、
+模型得逐字复述原文——模型一旦忘了先删，两条矛盾记忆就无标记共存，注入时只能靠日期让模型猜。
+现在 `superseded_by` 字段让"新事实取代旧事实"成为数据状态：正确性从"依赖模型自觉"
+变成"由数据层保证"。被取代的旧记忆保留在 SQLite 里可回溯，但不再注入、也不再进向量索引。
+
+---
+
+## 四之三、Node 运行时能力：异步上下文 + CPU 密集任务隔离（2026-11-18）
+
+这一节记录两件事：把"当前是谁"从层层传参改成异步上下文自动传递；
+把 CPU 密集的 embedding 推理从主线程挪到 worker 线程。
+
+### 1. 请求上下文（`runtime.js` + `auth.js`）
+
+`runtime.js` 早就有 AsyncLocalStorage，但当时只挂了 `requestId`（为了给日志打标）。
+现在扩展成完整的请求上下文：
+
+| 函数 | 作用 |
+|---|---|
+| `getContext()` | 取当前异步链上的完整上下文 |
+| `getUserId()` | 取当前用户 id |
+| `setContext(patch)` | 浅合并补充字段（鉴权后发布身份用） |
+
+**为什么业务代码需要它**：记忆读写按 userId 隔离、审计记 actor、配额按用户计、
+向量检索按 userId 圈定可见范围——这些函数都在调用链深处
+（工具执行 → 记忆判定 → 向量检索）。要拿到 userId 只有两条路：
+层层传参（每加一层调用改一次签名，漏传不报错，直接导致 A 用户读到 B 用户的记忆），
+或者从异步上下文取（不改任何函数签名）。所以选了后者。
+
+**为什么 `setContext` 是改同一个 store 对象，而不是重新 `run()` 一个新 store**：
+ALS 的 store 在 `run()` 作用域内是同一个对象引用，改属性后所有后续异步调用立即看到新值。
+若每次 `run()` 新开 store，已经在飞的异步任务仍指向旧 store，
+会出现"身份改了但旧任务读到旧身份"的竞态。
+
+**身份在哪发布**：`auth.js` 的 `requireAuth` 在两条凭证分支（API Key / session）
+确定身份后各调一次 `publishIdentity(req.user)`，把 userId/username/role 写进上下文。
+
+**验证**：`test-async-context.cjs` 13 条，其中最关键的是「4 个并发请求的身份全程未串号」——
+用不同长度的 sleep 打乱完成顺序，断言每个请求在异步链深处读到的始终是自己的 userId。
+这是数据越权的最后一道防线，不能只测"能读到"，必须测"不会串"。
+
+### 2. embedding worker（`embedding-pool.js` + `embedding-worker.js`）
+
+**问题**：`@xenova/transformers` 在 Node 下走 onnxruntime-node，`session.run()` 是**同步**的。
+`await extractor(...)` 只是把同步结果包进 Promise，await 前后并没有让出事件循环——
+主线程在这段时间完全不处理任何事件。
+
+**实测（`npm run eval:probe-blocking`）**，event loop lag（定时器实际触发 - 计划触发）：
+
+| 场景 | 耗时 | lag 峰值 |
+|---|---|---|
+| 基线（无 embedding） | — | 3ms |
+| 单条推理（检索） | 5ms | 无明显影响 |
+| 50 段批量（文档入库） | 219ms | **209ms** |
+| 200 段批量（大文档入库） | 820ms | **810ms** |
+
+结论：一次文档入库会把整个进程堵住 0.2~0.8 秒，期间所有并发请求一起卡。
+
+**做法**：主线程只收发消息，推理在 worker 线程跑。改造后 100 段批量推理 374ms，
+**event loop lag 峰值 1ms**（见 `test-embedding-worker.cjs`）。
+
+**降级是必须的**：worker 挂了（模型文件损坏、内存不足、平台限制线程数）时，
+自动退回主线程同步推理——慢一点但功能正常。直接抛错会把局部故障放大成全局故障。
+连续失败 3 次后永久关闭 worker 通道，全部走降级，避免"启动就崩→重启→又崩"的无限循环。
+
+**worker 与主线程的向量必须逐位一致**：两条路径用的是**完全相同的调用方式**
+（pipeline 直接吃数组），不做任何"优化"。如果两边算法有细微差别，同一条内容会得到
+两个不同向量，检索结果会飘——那种 bug 极难排查。测试里用严格相等（不用近似）断言。
+
+**踩坑：worker 会阻止进程退出（Node 机制，不是本项目的 bug）**：
+主线程只要挂了 `worker.on('message')`，就会建立一个活跃的 MessagePort 持有事件循环，
+**`worker.unref()` 抵消不掉它**。实测对照（Node 22）：
+
+| 组合 | 进程能否自行退出 |
+|---|---|
+| 无 message listener | ✅ |
+| 有 message listener | ❌ |
+| 有 message listener + `unref()` | ❌ |
+
+后果很实际：CLI 工具（`eval/ingest-corpus.js`）、测试脚本用完 embedding 后挂住不退出，
+CI 一直等到超时。
+
+**解法：worker 空闲自毁**。worker 内部在任务结束后启动空闲定时器，到期没人用就自己退出；
+主线程收到 `__idle_exit__` 通知后把 worker 置空，下次调用时重建。
+空闲时长自适应——干过 3 个以上任务的 worker 给 5 分钟（高频服务几乎不重建），
+一直闲着的给 30 秒（短命脚本能尽快干净退出）。
+配置项：`EMBEDDING_IDLE_MS`（默认 30000）、`EMBEDDING_BUSY_IDLE_MS`（默认 300000）。
+
+**进程退出时的兜底**：`embedding-pool` 注册 `beforeExit` 钩子回收 worker；
+`runtime.js` 的优雅关闭 `finish()` 里也调 `terminate()`——worker 持有模型内存，
+不回收等于把内存留给操作系统慢慢回收。
+
+**可观测**：`GET /api/health` 返回 `embedding` 字段（worker 是否存活、挂起任务数、
+连续失败次数、是否已永久降级、最后一次错误），运维一眼能看出当前跑在哪条路径上。
+
+### 3. 新增测试与命令
+
+| 脚本 | 命令 | 覆盖 |
+|---|---|---|
+| `test-async-context.cjs` | `npm run test:async-context` | 13 条：上下文读写、穿透 await/定时器、长连接稳定、**并发不串号**、无上下文降级 |
+| `test-embedding-worker.cjs` | `npm run test:embedding-worker` | 13 条：向量逐位一致、lag < 50ms、批量正确性、降级路径、worker 回收 |
+| `probe-embedding-blocking.cjs` | `npm run eval:probe-blocking` | 阻塞实测：基线 / 单条 / 50 段 / 200 段 四档 lag 对比 |
+
+**测试有效性的验证（变异测试）**：把 `runWithFallback` 里的 worker 调用换成直接走降级，
+`test-embedding-worker.cjs` 立刻从 13/13 变成 10/13——lag 断言从 <50ms 变成 386ms，
+证明这条断言真的测到了 worker 路径，不是永远绿的摆设。
+
+**注入策略**：核心记忆（identity / constraint / importance ≥ 80）无条件全量注入；
+一般记忆按当前问题做向量检索 top-8，重排公式是「向量相关度 × 衰减系数」。
+检索失败或召回为空时降级到"按加权分取前 N 条"——保证"用户是谁""对什么过敏"永远不丢。
+
+**注入带 id**：原来记忆没有 id，模型要删一条必须逐字复述原文，措辞差一个字就删不掉。
+现在每条带 `[id=N]`，`forget` 工具同时支持 `id` 与原文两种入参。
+
+**踩坑记录**：
+- `decayFactor` 默认用 `Date.now()`，golden set 里必须显式传固定基准时间，否则用例不可重复。
+- 对账时若把"被取代的历史记录"也算进应有集合，索引会比有效记忆多出条目——被取代的旧记忆
+  既白占召回位，又会给 LLM 判定喂一条已被推翻的旧事实。`reconcileIndex` 现在只认有效记忆。
+- `prepareChatStream` 必须保持**同步**（await 掉 streamText 会让流式失效），
+  所以异步的记忆检索拆到 `memory-context.js`，由路由层先 await 出结果再传进去。
+- **并发写会把索引文件写坏**（详见上文"为什么记忆索引必须加串行队列"）。
+  这条踩坑还带出一个方法论教训：**修复它的自愈机制会把 bug 变成一条永远绿的测试**——
+  只断言"索引还能读"根本发现不了损坏（自愈已经把索引重建好了）。
+  断言必须落在可观测指标上（`rebuildCount`），并且用**变异测试**验证用例真的有效：
+  把队列改成 `fn()` 直接执行，用例必须立刻报错。
+
+**新增端点**：`POST /api/memory/reindex` —— 补建存量记忆的向量（功能上线前写入的记忆没有向量，
+检索召回率会明显偏低）。`GET /api/memory` 改为只返回有效记忆。
+
+**"什么时候该调 reindex"由系统判断，不用靠猜**：`GET /api/memory` 现在会做索引体检，
+比对「SQLite 有效记忆数」与「向量索引条数」，不一致就返回 `indexOutOfSync: true`，
+前端「记忆」页显示告警并给一个「重建索引」按钮。三种需要重建的场景：
+① 记忆功能上线前写入的存量记忆（那时还没有独立索引目录）；
+② 换机器部署 / 备份只带了 `.db` 没带 `vector-index` 目录；
+③ 手工删过索引目录。
+平时不需要手动调——新增、删除、被取代的记忆都会自动同步索引。
 
 ---
 
@@ -278,7 +555,8 @@ Golden Set 分层（确定性业务逻辑 vs 概率性检索质量）、单一�
 |---|---|---|
 | `POST /agui` | **是（主链路）** | ChatEngine 走这里，AG-UI 协议，唯一的聊天入口 |
 | `GET /api/documents` | **是** | 左侧文档栏 |
-| `POST /api/upload-doc` | **是** | 上传 → 解析 → 切块 → 覆盖同名旧片段 → 入库，一次完成 |
+| `POST /api/upload-doc` | **是** | 单文件上传 → 解析 → 切块 → 覆盖同名旧片段 → 入库，一次完成（前端单文件/多文件都走批量端点，此端点保留供外部集成兼容） |
+| `POST /api/upload-docs` | **是** | 批量上传（2026-11-26 新增）：`array('files',20)` 一次收多个，逐文件独立入库、部分成功，返回 `{total,succeeded,failed,results}`；与单文件共用 `ingestOneDocument()` |
 | `POST /api/documents/delete` | **是** | 按文件名删全部片段 |
 | `POST /api/session-files/upload` | **是** | 会话附件上传（文档解析成文本、图片转 base64，都不进知识库） |
 | `POST /api/session-files/delete` | **是** | 删会话附件 |

@@ -203,6 +203,7 @@ IMAGE_SIGN_SECRET=<openssl rand -hex 32 生成>
 - 弱口令会被 `security.js` 的启动自检拦下（进程直接退出，日志里有中文原因），这是故意的。
 - `NODE_ENV` / `LOG_TO_FILE` / `HF_ENDPOINT` 已写进 Dockerfile，不必重复填。
 - 可选：`WARMUP_EMBEDDING=1`（后台预热模型，第一个用户不用等）、`OPS_ALERT_WEBHOOK`（错误阈值告警）、`IMAGE_SIGN_TTL_DAYS`（图片链接有效期，会让历史图片过期，慎开）。
+- 可选：`TENANT_HOST_MODE=1`（多租户子域名入口）。开启后 `acme.yourdomain.com` 自动进 Acme 的租户库，不用登录页选租户。前提：DNS 把 `*.yourdomain.com` 泛解析到这个服务，并用默认库 admin 调 `/api/admin/tenants` 注册租户 `acme`。不开也能用——前端会显式带 `X-Tenant-Id` 头，两种方式都指向同一个租户库。
 
 ---
 
