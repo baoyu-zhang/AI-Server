@@ -47,13 +47,19 @@ const fs = require('node:fs')//文件系统模块的惯用变量名
 const DB_FILE = require('./paths').PATHS.DB_FILE
 fs.mkdirSync(path.dirname(DB_FILE), { recursive: true }) //在打开数据库文件之前确保目录已经存在
 
-const db = new DatabaseSync(DB_FILE) //创建数据库实例，如果文件不存在会自动创建一个新的
+
+function initializeSchema(targetDb) {
 
 // WAL：写不阻塞读，掉电也不容易丢半个事务。单机服务的标准配置。
-db.exec('PRAGMA journal_mode = WAL;')//切到 WAL 日志模式 → 读写并发 + 崩溃不丢半事务
-db.exec('PRAGMA foreign_keys = ON;')//打开外键检查 → 保证引用完整性（且每次连接都要开）
+targetDb.exec('PRAGMA journal_mode = WAL;')//切到 WAL 日志模式 → 读写并发 + 崩溃不丢半事务
+targetDb.exec('PRAGMA foreign_keys = ON;')//打开外键检查 → 保证引用完整性（且每次连接都要开）
+// busy_timeout：另一个连接（备份脚本、外部工具、将来可能的第二进程）正持有写锁时，
+// 不要立刻抛 SQLITE_BUSY，而是最多等 5 秒。默认 0 会让并发写直接失败——
+// 单进程内共享一个连接时几乎碰不到，但备份/迁移/外部 sqlite3 接入时是真实风险。
+// 5 秒足够覆盖正常的短事务，又不会让故障请求挂太久。
+targetDb.exec('PRAGMA busy_timeout = 5000;')
 
-db.exec(`
+targetDb.exec(`
 CREATE TABLE IF NOT EXISTS users (  
   id            TEXT PRIMARY KEY,
   username      TEXT UNIQUE NOT NULL,
@@ -135,6 +141,34 @@ CREATE TABLE IF NOT EXISTS chat_images (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_chat_images_user ON chat_images(user_id, created_at);
+
+-- ===== API Key 与 Webhook（多租户分库后必须随库一起建）=====
+-- 这两张表原先由 api-keys.js / webhook-store.js 在模块加载时各自 db.exec 建。
+-- 单库时没问题；分库后租户库是 initializeSchema 建的，模块级那段只会在默认库执行一次，
+-- 租户库就会缺表 → 租户一调 /api/keys 就 "no such table: api_keys"。
+-- 所以把建表语句收进这里，保证每个租户库 schema 完整。两处都保留 CREATE IF NOT EXISTS，
+-- 幂等，重复执行无害。
+CREATE TABLE IF NOT EXISTS api_keys (
+  id           TEXT PRIMARY KEY,
+  user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name         TEXT NOT NULL DEFAULT '',
+  key_prefix   TEXT NOT NULL,
+  key_hash     TEXT NOT NULL UNIQUE,
+  created_at   INTEGER NOT NULL,
+  last_used_at INTEGER,
+  revoked_at   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id);
+CREATE TABLE IF NOT EXISTS webhooks (
+  id          TEXT PRIMARY KEY,
+  user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  url         TEXT NOT NULL,
+  events      TEXT NOT NULL,
+  secret      TEXT NOT NULL,
+  created_at  INTEGER NOT NULL,
+  disabled_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_webhooks_user ON webhooks(user_id);
 `)
 
 // ===========================================================================
@@ -149,7 +183,7 @@ CREATE INDEX IF NOT EXISTS idx_chat_images_user ON chat_images(user_id, created_
 // 遇到已经存在的列就会报 duplicate column。探测一次即可兼容所有历史库，
 // 这是「版本化」与「幂等」两道保险叠加，不是冗余。
 // ===========================================================================
-const SCHEMA_VERSION = 5
+const SCHEMA_VERSION = 6
 
 /**
  * 列不存在才执行 DDL。
@@ -160,9 +194,9 @@ const SCHEMA_VERSION = 5
  */
 function addColumnIfMissing(table, column, ddl) {
   // PRAGMA table_info 返回一行一列的信息，取 name 就是已有列名清单
-  const cols = db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name)
+  const cols = targetDb.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name)
   if (cols.includes(column)) return false
-  db.exec(ddl)
+  targetDb.exec(ddl)
   return true
 }
 
@@ -239,7 +273,7 @@ const MIGRATIONS = [
       // 老调用点可能传空 userId（例如内部脚本），加了外键会直接插入失败；
       // 而且本表的数据清理由 session-files-store.js 的 deleteByUser 显式负责，
       // 与「删用户」事务配合，比依赖级联更可控（也便于只清附件不清账号）。
-      db.exec(`
+      targetDb.exec(`
         CREATE TABLE IF NOT EXISTS session_files (
           file_id    TEXT PRIMARY KEY,                  -- 与磁盘 JSON 同名，也是前端拿到的 id
           session_id TEXT NOT NULL,                    -- 属于哪个会话；重启后按它整组回填内存
@@ -253,25 +287,137 @@ const MIGRATIONS = [
       `)
       console.log('[db] v5 已创建 session_files 表与索引')
     }
+  },
+  {
+    version: 6,
+    name: 'user_memory 扩展（软取代 / 重要性 / 衰减 / 分类）',
+    up() {
+      // ===== 为什么加这些列 =====
+      // 原表只有 user_id / content / created_at 三个字段，只能表达"一句话事实 + 写入时间"，
+      // 导致四个能力做不出来：
+      //   ① 无法软取代：矛盾记忆只能硬删（forget 精确匹配原文），模型忘了先删就两条并存且无标记，
+      //      注入时只能靠日期让模型自己猜哪条对。superseded_by 让"新事实取代旧事实"
+      //      变成数据状态，而不是依赖模型自觉。
+      //   ② 无法按重要性淘汰：原来只有 created_at，淘汰规则是"最旧先出"，
+      //      "用户对花生过敏"会被"用户今天想喝咖啡"挤掉。
+      //      importance 存 LLM 打的 0-100 分，淘汰时按 importance × decay 加权。
+      //   ③ 无法做时效衰减：只有写入时间，没有"最近什么时候被用过"，
+      //      长期没用过的记忆和昨天用过的记忆在注入时权重一样。
+      //      last_used_at + access_count 支撑 Mem0 式 decay（最近访问加权、长期未用降权）。
+      //   ④ 无法分层注入：改成"核心记忆全量注入 + 一般记忆按需检索"后，
+      //      需要一个稳定的分类依据，category 存 identity/preference/constraint/fact。
+      //
+      // ===== 为什么每列都带 DEFAULT =====
+      // 历史库里的老记忆没有这些值，必须给合理默认值而不是 NULL：
+      //   importance=50（中位分，不因升级就立刻被淘汰）、confidence=1（老数据是明确写入的）、
+      //   superseded_by=NULL（老数据都视为有效）、category='fact'（最保守的分类）。
+      //   last_used_at=0 表示"从未被使用过"，衰减计算时用 created_at 兜底（见 memory-store.js）。
+      const cols = [
+        ['updated_at', 'ALTER TABLE user_memory ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;'],
+        ['last_used_at', 'ALTER TABLE user_memory ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0;'],
+        ['importance', 'ALTER TABLE user_memory ADD COLUMN importance INTEGER NOT NULL DEFAULT 50;'],
+        ['confidence', 'ALTER TABLE user_memory ADD COLUMN confidence REAL NOT NULL DEFAULT 1.0;'],
+        ['access_count', 'ALTER TABLE user_memory ADD COLUMN access_count INTEGER NOT NULL DEFAULT 0;'],
+        ['superseded_by', 'ALTER TABLE user_memory ADD COLUMN superseded_by INTEGER;'],
+        ['category', "ALTER TABLE user_memory ADD COLUMN category TEXT NOT NULL DEFAULT 'fact';"]
+      ]
+      for (const [col, ddl] of cols) {
+        if (addColumnIfMissing('user_memory', col, ddl)) {
+          console.log(`[db] v6 user_memory 已新增 ${col} 列`)
+        }
+      }
+      // 支撑两条高频查询：只取有效记忆（superseded_by IS NULL）、按用户+时间排序
+      targetDb.exec('CREATE INDEX IF NOT EXISTS idx_memory_active ON user_memory(user_id, superseded_by, created_at);')
+    }
   }
 ]
 
 {
   // PRAGMA user_version 是 SQLite 内置的用户版本号，存在数据库文件头里，随备份一起走。
   // 新库读到 0，逐个执行所有迁移；已是最新版本的库一个都不跑，启动零开销。
-  const row = db.prepare('PRAGMA user_version').get()
+  const row = targetDb.prepare('PRAGMA user_version').get()
   const current = Number(row?.user_version || 0)
   for (const migration of MIGRATIONS) {
     if (current >= migration.version) continue
     migration.up()
     // 每跑完一项就立刻写回版本：万一中途崩在第 3 项，下次启动从第 3 项续跑，
     // 不会把已成功的 1、2 再执行一遍（虽然探测能兜住，但少做无用功）。
-    db.exec(`PRAGMA user_version = ${migration.version}`)
+    targetDb.exec(`PRAGMA user_version = ${migration.version}`)
     console.log(`[db] 迁移完成 v${migration.version}：${migration.name}`)
   }
   if (current < SCHEMA_VERSION) {
     console.log(`[db] schema 版本：${current} → ${SCHEMA_VERSION}（共 ${MIGRATIONS.length} 项迁移）`)
   }
 }
+}
 
-module.exports = db
+// ===========================================================================
+// 多租户路由（阶段 1）
+// ===========================================================================
+// 上面这段「建库 + 迁移」现在收在 initializeSchema(targetDb) 里，默认库和新租户库
+// 走完全相同的初始化——不会因为新库漏跑某个 ALTER 就出现「租户库少了列」的怪问题。
+// 对外仍然导出一个 db 对象，所有旧的 db.prepare()/db.exec() 调用点一行都不用改：
+// Proxy 根据当前租户上下文把方法转发到对应的 DatabaseSync 实例。
+//
+// 关键：没有租户上下文时落到默认库，也就是原来的 DB_FILE。所以阶段 1 上线后，
+// 老功能（包括启动期脚本、定时任务、工具内部调用）看到的还是原来那一个库。
+const tenant = require('./tenant')
+
+const defaultDb = new DatabaseSync(DB_FILE)
+initializeSchema(defaultDb)
+
+/** tenantId -> DatabaseSync。默认库先放进去，新租户库按需打开 */
+const tenantDbs = new Map([[tenant.DEFAULT_TENANT, defaultDb]])
+
+/**
+ * 取某个租户的库。第一次访问时自动建目录、建表、跑迁移，之后复用连接。
+ * 未注册 / 已停用的租户直接抛错——不允许「随便编个 id 就自动生成一个库」，
+ * 那会让拼错 id 的请求静默落到空库，问题极难排查。
+ */
+function getTenantDb(id) {
+  const tid = id || tenant.DEFAULT_TENANT
+  if (tenantDbs.has(tid)) return tenantDbs.get(tid)
+  const record = tenant.getTenant(tid)
+  if (!record) throw new Error(`租户未注册：${tid}`)
+  if (record.status !== 'active') throw new Error(`租户已停用：${tid}`)
+  const file = tenant.tenantDbFile(tid)
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const instance = new DatabaseSync(file)
+  try {
+    initializeSchema(instance)
+  } catch (err) {
+    try { instance.close() } catch { /* 初始化失败时关不掉也不影响抛错 */ }
+    throw err
+  }
+  tenantDbs.set(tid, instance)
+  console.log(`[db] 租户库已加载：${tid} -> ${file}`)
+  return instance
+}
+
+/** 关停时关闭所有租户连接，让每个库的 WAL 都正常 checkpoint */
+function closeAll() {
+  for (const [id, instance] of tenantDbs) {
+    try { instance.close() } catch (err) { console.warn(`[db] 关闭租户 ${id} 的库失败：${err.message}`) }
+  }
+  tenantDbs.clear()
+}
+
+/**
+ * 路由代理：业务代码看到的还是那个 db.prepare()/db.exec()，
+ * 实际执行的是当前租户对应的连接。close() 特判为关闭全部，
+ * 否则优雅关闭只会关掉默认库，租户库的 WAL 会留在磁盘上。
+ */
+const router = new Proxy({}, {
+  get(_target, prop) {
+    if (prop === 'getDefault') return () => defaultDb
+    if (prop === 'getForTenant') return getTenantDb
+    if (prop === 'getOpenTenants') return () => [...tenantDbs.keys()]
+    if (prop === 'closeAll') return closeAll
+    if (prop === 'close') return closeAll
+    const instance = getTenantDb(tenant.getTenantId())
+    const value = instance[prop]
+    return typeof value === 'function' ? value.bind(instance) : value
+  }
+})
+
+module.exports = router

@@ -5,9 +5,24 @@
  * 比引依赖、配拦截器轻得多。401 统一在这里翻出来，App.vue 据此弹出登录层。
  */
 import { ref } from 'vue'
+import { tenantHeaders } from './tenant'
 
 const TOKEN_KEY = 'auth_token'
 const USER_KEY = 'auth_user'
+
+/**
+ * 租户隔离：token 按 origin 存（localStorage 天然按域名隔离），acme.example.com
+ * 和 beta.example.com 的 token 互不覆盖。但为防万一（比如同一域名下切换租户），
+ * 换租户时清掉旧登录态——否则会拿 A 的 token 去 B 的库查，得到一个莫名其妙的 401。
+ */
+const TENANT_KEY = 'auth_tenant'
+const currentTenant = tenantHeaders()['X-Tenant-Id'] || ''
+const cachedTenant = localStorage.getItem(TENANT_KEY) || ''
+if (currentTenant !== cachedTenant) {
+  localStorage.removeItem(TOKEN_KEY)
+  localStorage.removeItem(USER_KEY)
+  localStorage.setItem(TENANT_KEY, currentTenant)
+}
 
 export interface AuthUser {
   userId: string
@@ -34,15 +49,17 @@ function persist() {
 }
 
 export function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
-  if (!token.value) return extra
-  return { Authorization: `Bearer ${token.value}`, ...extra }
+  // 租户头必须先于 token 判断：登录/注册时还没有 token，但同样要在正确的库里查用户
+  const headers = { ...tenantHeaders(), ...extra }
+  if (!token.value) return headers
+  return { Authorization: `Bearer ${token.value}`, ...headers }
 }
 
 /** 登录成功后写入本地；服务端 401 时由 clearAuth 清空 */
 export async function login(username: string, password: string): Promise<void> {
   const res = await fetch('/api/auth/login', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ username, password })
   })
   const body = await res.json().catch(() => ({}))
@@ -55,7 +72,7 @@ export async function login(username: string, password: string): Promise<void> {
 export async function register(username: string, password: string): Promise<void> {
   const res = await fetch('/api/auth/register', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ username, password })
   })
   const body = await res.json().catch(() => ({}))

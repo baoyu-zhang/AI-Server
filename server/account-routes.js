@@ -30,7 +30,8 @@ const express = require('express')
 const db = require('./db')
 const { hashPassword, verifyPassword } = require('./auth') // 复用同一套 scrypt 哈希/校验，不另写一份
 const { recordAudit } = require('./audit')
-const { listMemories, deleteMemory } = require('./memory-store') // 记忆读写直接复用现成函数
+const { listMemories, listActiveMemories, deleteMemory } = require('./memory-store') // 记忆读写直接复用现成函数
+const { reconcileIndex, deleteMemoryVector, getMemoryIndexStats } = require('./memory-vector') // 记忆向量索引对账（补建存量记忆的向量）
 const { deleteThread, exportUserData } = require('./threads-store') // 会话删除/数据导出收口在 store 层
 
 const accountRouter = express.Router()
@@ -117,14 +118,65 @@ accountRouter.get('/account/export', (req, res) => {
 // ---------------------------------------------------------------------------
 // 3) 长期记忆：列表
 // ---------------------------------------------------------------------------
-accountRouter.get('/memory', (req, res) => {
+accountRouter.get('/memory', async (req, res) => {
   try {
-    // 直接复用 memory-store 现成的 listMemories(userId)：它已按 user_id 过滤、
-    // 按时间正序返回 [{id, content, createdAt}]，正好是契约要的结构，不重写查询
-    const data = listMemories(req.user.userId)
-    res.json({ ok: true, data })
+    // 只返回"有效记忆"（未被新事实取代的）。
+    // 原因：被取代的旧记忆已经不再注入模型，用户在管理界面看到它、
+    // 又不能删（它只是被标记），会困惑。让界面只显示真正生效的那批更一致。
+    // 需要看历史时用 includeSuperseded=true（管理/审计场景）。
+    const data = listActiveMemories(req.user.userId)
+
+    // ===== 索引体检：把"什么时候该调 reindex"这个判断交给系统，而不是让用户猜 =====
+    // 记忆向量索引是"可重建的缓存"，SQLite 才是事实来源。两者条数对不上意味着：
+    //   索引少了 → 那些记忆检索召回不到（只能走降级路径按重要性选取）；
+    //   索引多了 → 召回了库里已经不存在的记录，LLM 判定会拿到"查无实据"的候选。
+    // 典型触发场景：① 记忆功能上线前写入的存量记忆（那时还没有独立索引目录）；
+    //   ② 换机器部署 / 备份只带了 .db 没带 vector-index 目录；
+    //   ③ 手工删过索引目录。
+    // 这里把差值直接告诉前端，用户点一下"重建索引"即可，不需要知道 reindex 这个接口。
+    let indexTotal = 0
+    let indexOutOfSync = false
+    let indexRebuildCount = 0
+    try {
+      const stats = await getMemoryIndexStats()
+      indexTotal = stats.byUser[req.user.userId] || 0
+      indexOutOfSync = indexTotal !== data.length
+      // 自愈次数是进程级健康指标：它增长说明索引文件被写坏过，
+      // 而索引损坏的唯一原因是并发写没被挡住（见 memory-vector.js 的串行队列）。
+      // 正常情况下长期为 0。
+      indexRebuildCount = stats.rebuildCount || 0
+    } catch (err) {
+      // 体检失败不影响列表本身：列表是从 SQLite 读的，永远可信。
+      // 索引体检只是附加信息，拿不到就当"不知道"，不报错也不谎报一致。
+      console.warn('[account] 记忆索引体检失败：', err.message)
+    }
+
+    res.json({ ok: true, data, indexTotal, dbTotal: data.length, indexOutOfSync, indexRebuildCount })
   } catch (err) {
     console.error('读取记忆失败', err)
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 3b) 长期记忆：重建向量索引
+// ---------------------------------------------------------------------------
+// 为什么需要这个接口：记忆的向量索引是"可重建的缓存"，
+// SQLite 才是事实来源。功能上线前写入的存量记忆没有向量，
+// 它们的检索召回率会明显低于新记忆（只能靠降级路径按重要性选取）。
+// 这个接口把该用户的存量记忆补建进索引，一次调用解决。
+accountRouter.post('/memory/reindex', async (req, res) => {
+  try {
+    const userId = req.user.userId
+    const memories = listActiveMemories(userId).map(m => ({
+      id: m.id, content: m.content, userId, category: m.category, importance: m.importance
+    }))
+    const result = await reconcileIndex(userId, memories)
+    console.log('[account] 记忆向量重建：%s 补建 %d / 重建 %d / 清理 %d',
+      userId, result.indexed, result.rebuilt, result.removed)
+    res.json({ ok: true, ...result, total: memories.length })
+  } catch (err) {
+    console.error('重建记忆向量索引失败', err)
     res.status(500).json({ error: err.message })
   }
 })
@@ -139,6 +191,11 @@ accountRouter.delete('/memory/:id', (req, res) => {
     const ok = deleteMemory(req.user.userId, req.params.id)
     // 404 同时覆盖「不存在」与「不属于你」：不区分，避免泄露记忆 id 的存在性
     if (!ok) return res.status(404).json({ error: '记忆不存在或无权删除' })
+    // 同步清向量索引：否则检索还会召回已删除的记忆，
+    // 而它的正文已经不在库里，模型判定时会拿到一条查无实据的候选。
+    deleteMemoryVector(req.user.userId, Number(req.params.id)).catch(err => {
+      console.warn('[account] 清理记忆向量失败：', err.message)
+    })
     recordAudit({
       userId: req.user.userId, actor: req.user.username, action: 'account.memory_delete',
       target: req.params.id, ip: req.ip
@@ -207,6 +264,50 @@ accountRouter.patch('/admin/users/:id/status', (req, res) => {
     res.json({ ok: true })
   } catch (err) {
     console.error('设置用户停用状态失败', err)
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// 7) 管理员：提升 / 降低本租户成员的角色（租户内 RBAC）
+// ---------------------------------------------------------------------------
+// 租户库是分库的，这里所有 db.prepare 自动落到当前租户库——租户 A 的 admin
+// 即使猜到租户 B 的用户 id，也查不到、改不到（B 的数据在另一个库文件里）。
+// 三道防自锁：
+//   ① 不能改自己（防止管理员把自己降权后租户无人可管）；
+//   ② 不能把最后一个 admin 降权（防止租户整体失去管理员）；
+//   ③ role 白名单，只允许 user/admin，禁止写入任意字符串。
+accountRouter.patch('/admin/users/:id/role', (req, res) => {
+  if (req.user?.role !== 'admin') return res.status(403).json({ error: '需要管理员权限' })
+  if (req.user?.authType !== 'session') return res.status(403).json({ error: '管理操作请用网页登录后进行' })
+
+  try {
+    const { role } = req.body || {}
+    if (role !== 'user' && role !== 'admin') {
+      return res.status(400).json({ error: 'role 只能是 user 或 admin' })
+    }
+    const targetId = req.params.id
+    if (targetId === req.user.userId) {
+      return res.status(400).json({ error: '不能修改自己的角色' })
+    }
+    const target = db.prepare('SELECT id, role FROM users WHERE id = ?').get(targetId)
+    if (!target) return res.status(404).json({ error: '用户不存在' })
+    if (target.role === 'admin' && role === 'user') {
+      const adminCount = db.prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'admin'").get().n
+      if (adminCount <= 1) {
+        return res.status(400).json({ error: '不能降低最后一个管理员的权限' })
+      }
+    }
+    if (target.role === role) return res.json({ ok: true, role })
+
+    db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, targetId)
+    recordAudit({
+      userId: req.user.userId, actor: req.user.username,
+      action: 'admin.set_role', target: targetId,
+      detail: { from: target.role, to: role, tenant: req.tenantId || 'default' }, ip: req.ip
+    })
+    res.json({ ok: true, role })
+  } catch (err) {
+    console.error('设置用户角色失败', err)
     res.status(500).json({ error: err.message })
   }
 })

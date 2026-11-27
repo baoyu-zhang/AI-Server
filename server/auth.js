@@ -117,6 +117,40 @@ function denyDisabled(req, res, { token, authType, userId, username }) {
 }
 
 /**
+ * 把已确定的身份发布到异步上下文（AsyncLocalStorage）。
+ *
+ * ===== 为什么需要这一步 =====
+ * 鉴权只解决"HTTP 这一层"知道是谁。但业务代码里"当前是谁"的需求出现在
+ * 调用链深处：remember 工具 → 记忆判定 → 向量检索 → 写入 user_memory。
+ * 这些函数不该、也不必层层接收 userId 参数——漏传一次就是数据越权
+ * （A 用户读到 B 用户的记忆），而且不报错，是最难查的一类 bug。
+ *
+ * AsyncLocalStorage 让身份跟着异步调用链自动传递：
+ *   await / setTimeout / Promise.then 之后，getUserId() 仍然读得到。
+ *
+ * ===== 为什么不是每次 setContext 都新开一个 ALS 作用域 =====
+ * 已经在飞的异步任务（定时器、已发出的模型流）仍持有旧 store 引用，
+ * 新 run() 会让它们看到"旧身份"，产生竞态。所以这里改成**修改同一个 store 对象**：
+ * 共享引用 → 所有后续异步调用立即看到新值。
+ *
+ * @param {{userId:string, username:string, role:string, authType:string}} user
+ */
+function publishIdentity(user) {
+  if (!user || !user.userId) return
+  try {
+    require('./runtime').setContext({
+      userId: user.userId,
+      username: user.username,
+      role: user.role,
+      authType: user.authType
+    })
+  } catch (err) {
+    // 上下文发布失败不该影响鉴权结果：req.user 已经挂好了，业务照常走
+    console.warn('[auth] 发布身份到异步上下文失败：', err.message)
+  }
+}
+
+/**
  * 鉴权中间件：所有业务端点的闸门。
  * 挂载顺序是关键——必须放在 /api/auth 路由之后，登录接口本身不能要求已登录。
  *
@@ -143,6 +177,7 @@ function requireAuth(req, res, next) {
     if (!user) return res.status(401).json({ error: 'API Key 归属用户不存在' })
     if (user.disabled) return denyDisabled(req, res, { token, authType: 'api-key', userId: user.id, username: user.username })
     req.user = { userId: user.id, username: user.username, role: user.role, token: null, authType: 'api-key' }
+    publishIdentity(req.user)
     return next()
   }
 
@@ -160,6 +195,7 @@ function requireAuth(req, res, next) {
   }
   if (row.disabled) return denyDisabled(req, res, { token, authType: 'session', userId: row.user_id, username: row.username })
   req.user = { userId: row.user_id, username: row.username, role: row.role, token, authType: 'session' }
+  publishIdentity(req.user)
   next()
 }
 
@@ -250,14 +286,35 @@ authRouter.post('/register', (req, res) => {
   if (exists) return res.status(409).json({ error: '用户名已被占用' })
     //randomUUID生成一个全局唯一的UUID，作为用户的ID，比自增的数字ID更安全
   const id = crypto.randomUUID()
-  db.prepare('INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)')
-    .run(id, username, hashPassword(password), Date.now())
+
+  // ===== 租户内 RBAC：租户库的第一个注册用户自动成为该租户管理员 =====
+  // 为什么这样做：默认租户的 admin 由启动时 ADMIN_USERNAME 环境变量引导（见 index.js），
+  // 但租户是运行时动态创建的，不可能给每个租户配一个环境变量。所以租户采用
+  // 「首个注册者即管理员」(first-user-wins)，和大多数自托管系统的引导方式一致。
+  //
+  // 零回归：默认租户 req.tenantId === 'default'，走原来的 INSERT（不含 role），
+  // role 靠 v2 迁移的 DEFAULT 'user' + env 引导，行为逐字节不变。
+  //
+  // 并发安全：用单条 INSERT ... SELECT CASE 原子判断，而不是先 COUNT 再 INSERT。
+  // 两个请求同时注册时，SQLite 串行化写，只有第一条看到 users 为空 → 只有一个 admin。
+  // 首条语句里的 COUNT 子查询读的是同一快照，不会出现两个 admin。
+  const isTenant = req.tenantId && req.tenantId !== 'default'
+  let role = 'user'
+  if (isTenant) {
+    db.prepare(`INSERT INTO users (id, username, password_hash, role, created_at)
+      SELECT ?, ?, ?, CASE WHEN (SELECT COUNT(*) FROM users) = 0 THEN 'admin' ELSE 'user' END, ?`)
+      .run(id, username, hashPassword(password), Date.now())
+    role = db.prepare('SELECT role FROM users WHERE id = ?').get(id).role
+  } else {
+    db.prepare('INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)')
+      .run(id, username, hashPassword(password), Date.now())
+  }
     //注册成功之后才将这个IP的这次请求的时间戳添加到Map中
   registerHits.get(req.ip || 'unknown')?.push(Date.now())
-  // 记录注册事件，用于统计
-  recordAudit({ userId: id, actor: username, action: 'auth.register', target: username, ip: req.ip })
+  // 记录注册事件，用于统计（租户首用户的 role=admin 也进审计，便于追溯谁是先驱管理员）
+  recordAudit({ userId: id, actor: username, action: 'auth.register', target: username, ip: req.ip, detail: { role, tenant: req.tenantId || 'default' } })
   //注册成功并签发凭证
-  res.json({ ok: true, token: createSession(id), user: { userId: id, username, role: 'user' } })
+  res.json({ ok: true, token: createSession(id), user: { userId: id, username, role } })
 })
 
 /**

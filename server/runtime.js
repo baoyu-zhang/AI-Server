@@ -27,6 +27,74 @@ function getRequestId() {
   return storage.getStore()?.requestId
 }
 
+/**
+ * 取当前异步链上的完整上下文。
+ *
+ * ===== 为什么要有这个（而不是只用 req.user）=====
+ * 业务代码里大量函数需要"当前是谁"：记忆读写按 userId 隔离数据、审计记 actor、
+ * 配额按用户计、向量检索按 userId 圈定可见范围。这些函数往往在调用链深处
+ * （工具执行 → 记忆判定 → 向量检索），要拿到 userId 只有两条路：
+ *   ① 层层传参 —— 每加一层调用就要改一次签名；工具链一深就记不住漏传。
+ *      更糟的是漏传不报错，只会让 A 用户读到 B 用户的记忆（数据越权，最难查）。
+ *   ② 从异步上下文里取 —— 不用改任何函数签名。
+ *
+ * AsyncLocalStorage 就是第二条路：store 跟着异步调用链自动传递，
+ * 过了 setTimeout / Promise.then / await 之后仍然读得到。
+ *
+ * 注意它**不是**替代 req.user：req.user 是 HTTP 层的请求对象，
+ * 一旦离开 HTTP 上下文（MCP 工具、后台任务、定时器回调）就没了；
+ * ALS 上下文只要 run() 的作用域还在就一直有效。
+ *
+ * @returns {object} 当前上下文（不在上下文中时返回空对象）
+ */
+function getContext() {
+  return storage.getStore() || {}
+}
+
+/**
+ * 取当前用户 id；不在请求上下文里返回 undefined。
+ * @returns {string|undefined}
+ */
+function getUserId() {
+  return storage.getStore()?.userId
+}
+
+/**
+ * 给当前上下文补充字段（浅合并）。
+ *
+ * 典型用法：鉴权中间件确定身份后调用 setContext({ userId, username, role })，
+ * 让后续所有异步调用都能读到，不用层层传参。
+ *
+ * ===== 为什么用「可变的 store 对象」而不是每次 run() 新开一个 =====
+ * ALS 的 store 在 run() 作用域内是同一个对象引用。直接改它的属性，
+ * 后续所有异步调用（setTimeout / Promise 链）读到的都是修改后的值——
+ * 因为它们共享同一个引用。
+ * 若 setContext 时重新 run() 一个新 store，已经在飞的异步任务仍指向旧 store，
+ * 就会出现"身份改了但旧任务读到旧身份"的竞态。
+ *
+ * @param {object} patch 要合并的字段
+ */
+function setContext(patch) {
+  const store = storage.getStore()
+  if (!store) return // 不在请求上下文里（例如后台定时任务里误调用），忽略
+  Object.assign(store, patch)
+}
+
+/**
+ * 在指定的异步上下文里跑一段逻辑，结束后自动恢复。
+ *
+ * ===== 和 setContext 的区别 =====
+ * setContext 改的是「已有 store」——请求中间件里用，因为已经在 storage.run() 作用域内。
+ * runWithContext 是「新开一个作用域」——给脚本/测试/后台任务用，它们一开始不在任何
+ * AsyncLocalStorage 作用域里，setContext 会静默失效（store 是 undefined）。
+ * 多租户的 runWithTenant 就靠这个在测试脚本里切换租户：
+ *   await runWithContext({ tenantId: 'acme' }, async () => { ... db.prepare(...) ... })
+ * 作用域内所有 await / then / setTimeout 都继承这个 tenantId，函数一返回自动恢复。
+ */
+function runWithContext(patch, fn) {
+  return storage.run({ ...(storage.getStore() || {}), ...patch }, fn)
+}
+
 function isReady() { return ready && !shuttingDown }
 function isShuttingDown() { return shuttingDown }
 function getActiveRequests() { return activeRequests }
@@ -103,6 +171,11 @@ function attachGraceful(server, { timeoutMs = Number(process.env.SHUTDOWN_TIMEOU
     finished = true
     if (shutdownTimer) clearTimeout(shutdownTimer)
     try {
+      // 回收 embedding worker：它会持有模型内存，不回收等于把内存留给操作系统慢慢回收。
+      // 放在 db.close() 之前——两者互不依赖，先收 worker 再关库。
+      require('./embedding-pool').terminate?.()
+    } catch { /* worker 回收失败不影响退出 */ }
+    try {
       // db.close() 让 WAL 正常 checkpoint；失败也不能阻止退出
       require('./db').close?.()
     } catch { /* 关库失败不影响退出 */ }
@@ -124,5 +197,7 @@ function attachGraceful(server, { timeoutMs = Number(process.env.SHUTDOWN_TIMEOU
 
 module.exports = {
   getRequestId, isReady, isShuttingDown, getActiveRequests,
-  attachRequestContext, attachGraceful, markReady
+  attachRequestContext, attachGraceful, markReady,
+  // 异步上下文：requestId 之外还能携带 userId 等横切信息
+  getContext, getUserId, setContext, runWithContext
 }

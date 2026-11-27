@@ -27,7 +27,11 @@ const { saveRun, listThreads, getThreadMessages } = require('./threads-store') /
 const { saveUsage, listUsage, sumUsage } = require('./usage-store') // 模型用量落库
 const { checkQuota, quotaSummary, setUserQuota } = require('./quota') // 每日 Token 配额（P0：成本闸门）
 const { createRateLimit } = require('./rate-limit') // 通用频控（P0：防合法凭证的高频滥用）
-const { addMemory, forgetMemory, listMemories } = require('./memory-store') // 跨会话长期记忆
+const { forgetMemory, listMemories, getMemory, deleteMemory } = require('./memory-store') // 跨会话长期记忆（写入链路已移到 memory-write.js）
+const { initMemoryVectorStore } = require('./memory-vector') // 记忆向量索引（读写与对账都封装在模块内）
+const { buildMemoryContext } = require('./memory-context') // 记忆注入策略（核心全量 + 一般检索）
+const { writeFactWithJudgement } = require('./memory-write') // 记忆写入统一链路（工具与自动抽取共用）
+const { scheduleAutoExtract } = require('./memory-auto') // 一轮对话结束后的异步事实抽取（fire-and-forget）
 const { createApiKey, listApiKeys, revokeApiKey } = require('./api-keys') // API Key 签发/校验
 const db = require('./db') // SQLite 数据层（RBAC 引导直接写 users.role）
 const { EVENTS: WEBHOOK_EVENTS, addWebhook, listWebhooks, deleteWebhook, dispatchWebhook } = require('./webhook-store') // Webhook 事件通知
@@ -39,6 +43,8 @@ const { accountRouter } = require('./account-routes') // P2：账号自助 / 记
 const { deleteDocumentByFileId } = require('./rag-vector') // P2：按文档唯一 id 清理向量片段
 const { getBranding } = require('./branding') // 第二阶段：运行时品牌配置（公开端点，登录页要用）
 const { licenseGate } = require('./license') // 第二阶段：许可状态与可选的到期停用闸门
+const { resolveTenant } = require('./tenant-resolve') // 多租户阶段 2a：把请求绑定到租户库（无租户头→默认库）
+const { router: tenantAdminRouter, requireDefaultTenant } = require('./tenant-admin-routes') // 多租户管理接口（仅默认库 admin）
 
 // ===== RBAC 引导：启动时按环境变量准备管理员账号 =====
 // 为什么启动时做而不是注册时：注册时判断"是不是第一个用户"很脆弱（重装库、
@@ -104,6 +110,7 @@ assertProductionConfig()
 // 顺序要求：安全头与请求上下文要挂在最外层，这样静态资源、健康检查、错误响应都带得上
 attachSecurity(app)
 attachRequestContext(app)
+app.use(resolveTenant) // 多租户：必须在 /api/auth 与 requireAuth 之前——登录和鉴权都要在正确的库里查用户
 app.use(express.json()) // 注册 JSON 请求体解析中间件
 app.use(httpLog) // 访问日志挂在请求上下文之后：每行访问日志自动带 requestId
 
@@ -152,7 +159,13 @@ app.get('/api/health', (req, res) => {
     ready: ok,
     uptime: Math.round(process.uptime()),
     activeRequests: getActiveRequests(),
-    shuttingDown: isShuttingDown()
+    shuttingDown: isShuttingDown(),
+    // embedding worker 状态：worker 挂了会自动降级到主线程同步推理，功能不中断，
+    // 但性能会退化——这个字段让运维一眼看出当前跑在哪条路径上。
+    embedding: require('./embedding-pool').getStatus(),
+    // 离线体检：vector = 命中本地模型走向量+BM25 混合；bm25 = 未找到模型、已禁用下载，
+    // 只用 BM25 关键词检索。运维用 mode 一眼判断客户现场是不是"缺模型降级"状态。
+    retrievalMode: require('./rag-vector').getEmbeddingMode()
   })
 })
 // ===== 会话图片读取（签名 URL，不走 Authorization 头）=====
@@ -237,6 +250,9 @@ function claimSession(sessionId, userId) {
 }
 // 启动服务初始化向量库
 initVectorStore().catch(err => console.error('向量库初始化失败', err))
+// 记忆向量索引独立于知识库索引（避免 BM25 的 df/idf 被记忆污染），
+// 失败不阻断启动：检索会降级成"按重要性选取"，功能仍然可用。
+initMemoryVectorStore().catch(err => console.error('记忆向量索引初始化失败（记忆检索将降级）', err))
 
 const DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY // 读取 DeepSeek API Key
 if (!DEEPSEEK_API_KEY) { // 校验 API Key 是否缺失
@@ -309,6 +325,10 @@ function mergeByRank(lists, topK) {
 // 把 SSE 编码逻辑塞进工具层会让 /v1 也依赖一套它不需要的东西。
 // 端点通过 hooks 注入自己的实现，/v1 不传就是空对象，行为不变。
 function createTools(sessionId, userId, hooks = {}) {
+  // 容量维护已抽到 memory-write.js（工具与自动抽取共用同一份逻辑）。
+  // 这里直接 import 的函数通过闭包捕获 userId 不现实，但因为函数签名本身就是 (uid, protectIds)，
+  // 工具内部调用时显式传 userId 即可。
+
   return {
     // ---- ① 服务端工具：模型调完立刻拿到结果 ----
     getCurrentTime: tool({
@@ -457,22 +477,23 @@ function createTools(sessionId, userId, hooks = {}) {
     remember: tool({
       // description 是"记什么"的唯一约束来源，这里刻意做了双向约束：
       //   正向列场景（称呼/偏好/职责），反向禁止（临时信息、对话内容照搬）。
+      // 第三条是本次改造新增的：以前要模型自己"先 forget 再 remember"，
+      // 现在写入链路会自动做冲突判定并软取代旧记忆，这条约束已不需要模型自觉遵守。
       description: `把关于用户的稳定事实保存为长期记忆（跨会话有效）。以下情况调用：
             1. 用户明确要求"记住……"；
             2. 用户透露了值得长期记住的信息：怎么称呼他/她、职位与工作职责、长期偏好（如"回答要简洁""用表格"）、团队成员等。
             不要调用：临时信息（"今天下午开会"）、一句话闲聊、与用户本人无关的知识。
-            注意：如果是更新已有偏好（如"以前喜欢花生，现在喜欢坚果"），必须先用 forget 删除旧记忆，再调用本工具保存新的，避免两条矛盾记忆共存。`,
+            如果新事实与已有记忆冲突（比如以前喜欢花生、现在喜欢坚果），直接调用本工具即可，
+            系统会自动把旧记忆标记为"已被取代"并停止注入，不需要你手动先删。`,
       inputSchema: z.object({
         fact: z.string().min(2).max(200).describe('一句话事实，如"用户叫小明，希望回答简洁"')
       }),
       execute: async ({ fact }) => {
-        // addMemory 内部做了去重（完全相同不重复存）与长度截断；返回 saved=false 也要如实告知，
-        // 模型读到"已存在"就不会反复保存同一条
-        const { saved, content } = addMemory(userId, fact)
-        console.log('[memory] remember:', saved ? '已保存' : '已存在', JSON.stringify(content))
-        return saved
-          ? `已记住：${content}（以后所有会话都有效）`
-          : `这条记忆已经存在，无需重复保存：${content}`
+        // 写入链路已抽到 memory-write.js：精确去重 → 向量粗筛 → LLM 判定 →
+        // 落库/软取代 → 补向量 → 容量维护。自动抽取走的是同一个函数，
+        // 避免两处逻辑分叉（一个做软取代、另一个不做，很快就会出问题）。
+        const result = await writeFactWithJudgement(userId, fact, { source: 'tool' })
+        return result.message
       }
     }),
 
@@ -481,17 +502,36 @@ function createTools(sessionId, userId, hooks = {}) {
       // 否则注入的 system 记忆会一直和新说法冲突。
       description: '删除一条长期记忆。当用户明确要求"忘掉……"或更正了此前让你记住的信息时调用',
       inputSchema: z.object({
-        fact: z.string().min(2).max(200).describe('要删除的记忆原文（需与保存时一致）')
+        fact: z.string().min(2).max(200).describe('要删除的记忆原文（需与保存时一致）'),
+        id: z.number().optional().describe('已知记忆 id 时直接传 id，比按原文匹配更可靠')
       }),
-      execute: async ({ fact }) => {
-        // 按内容精确匹配删除；删除失败通常是用户记错了原文——
-        // 返回现有记忆列表让模型能引导用户确认要删哪条
-        const removed = forgetMemory(userId, fact)
-        console.log('[memory] forget:', removed ? '已删除' : '未找到', JSON.stringify(fact))
-        if (removed) return `已忘掉：${fact}`
-        const rest = listMemories(userId).map(m => `- ${m.content}`).join('\n')
+      execute: async ({ fact, id }) => {
+        // 优先按 id 删：模型从注入的 system 里能看到 id，按 id 删不需要逐字复述原文。
+        // 按内容精确匹配是兜底——模型复述稍有出入就删不掉，这是原来最大的操作缺口。
+        let removed = false
+        let target = fact
+        if (id) {
+          const row = getMemory(userId, id)
+          if (row) {
+            target = row.content
+            removed = deleteMemory(userId, id)
+            // 向量索引也要同步删，否则检索还会召回已删除的记忆
+            deleteMemoryVector(userId, id).catch(err => console.warn('[memory] 向量索引删除失败：', err.message))
+          }
+        }
+        if (!removed) {
+          removed = forgetMemory(userId, fact)
+          if (removed) {
+            // 按内容删掉的，把对应 id 找出来同步清向量索引
+            const hit = listMemories(userId, { includeSuperseded: true }).find(m => m.content === String(fact || '').trim())
+            if (hit) deleteMemoryVector(userId, hit.id).catch(() => { })
+          }
+        }
+        console.log('[memory] forget:', removed ? '已删除' : '未找到', JSON.stringify(target))
+        if (removed) return `已忘掉：${target}`
+        const rest = listMemories(userId).map(m => `- [id=${m.id}] ${m.content}`).join('\n')
         return rest
-          ? `没有找到这条记忆。当前保存的记忆有：\n${rest}`
+          ? `没有找到这条记忆。当前保存的记忆有：\n${rest}\n（请按上面的 id 或原文重新调用）`
           : '没有找到这条记忆，当前没有保存任何记忆。'
       }
     }),
@@ -1345,12 +1385,22 @@ app.post('/agui', aguiRateLimit, async (req, res) => {
     const imageByFileId = new Map(getSessionImages(sessionId).map(image => [image.fileId, image]))
     // AG-UI 结构化历史还原成 AI SDK 消息，再交给 chat-core 统一处理
     const chatMessages = aguiToChatMessages(aguiMessages, fileId => imageByFileId.get(fileId))
+    // 记忆上下文：核心记忆全量注入 + 一般记忆按当前问题向量检索。
+    // 这里必须 await —— 检索要跑 embedding 模型。chat-core 保持同步是为了不破坏流式，
+    // 所以异步部分放在路由层做完再传进去。
+    const memoryContext = await buildMemoryContext(userId, '', chatMessages)
+    if (memoryContext.stats.total) {
+      console.log('[agui] 记忆注入：核心 %d 条 + 检索 %d 条（共 %d 条%s）',
+        memoryContext.stats.core, memoryContext.stats.retrieved, memoryContext.stats.total,
+        memoryContext.stats.degraded ? '，检索降级' : '')
+    }
     // 裁剪上下文 + 注入附件清单 + 挂载图片 + 选模型
     // 同一个对象赋给 chatStream：finally 里要拿它 await usage 记账
     const { result, meta } = chatStream = prepareChatStream({
       messages: chatMessages,
       sessionId,
       userId, // 注入跨会话长期记忆（system 层），remember/forget 工具写入也靠它归属
+      memoryContext, // 预构建的记忆上下文（不传则回落全量注入）
       model: requestedModel, // 用户选的模型（未传则由 thinking 决定）
       thinking, // 深度思考开关
       tools,
@@ -1430,7 +1480,7 @@ app.post('/agui', aguiRateLimit, async (req, res) => {
           function: { name: part.toolName, arguments: JSON.stringify(part.input ?? {}) }
         }
         if (carrier) {
-          ;(carrier.toolCalls ||= []).push(toolCall)
+          ; (carrier.toolCalls ||= []).push(toolCall)
         } else {
           currentTextMsg = { id: parentMessageId, role: 'assistant', content: '', toolCalls: [toolCall] }
           runMessages.push(currentTextMsg)
@@ -1598,7 +1648,11 @@ app.post('/agui', aguiRateLimit, async (req, res) => {
       }
     }
   } catch (err) {
-    if (closed || err?.name === 'AbortError') {
+    // 空闲看门狗超时：给用户一个明确错误，而不是静默结束的空回复
+    if (chatStream?.didTimeout?.()) {
+      console.warn('[agui] 模型响应空闲超时，runId=%s', runId)
+      send({ type: 'RUN_ERROR', message: '模型长时间未响应，已自动中止，请重试', code: 'MODEL_TIMEOUT' })
+    } else if (closed || err?.name === 'AbortError') {
       console.log('[agui] 请求已中断，runId=%s', runId)
     } else {
       console.error('[agui] 处理失败', err)
@@ -1606,6 +1660,10 @@ app.post('/agui', aguiRateLimit, async (req, res) => {
     }
   } finally {
     finished = true
+    // 清理模型空闲看门狗的计时器（超时则已触发，未超时则取消）。
+    // 放在 finally 最前面：无论正常结束、工具中断、异常还是客户端断开都要清，
+    // 否则每个请求残留一个 timer，长时间运行会累积。
+    if (chatStream?.cleanupWatchdog) chatStream.cleanupWatchdog()
     // 会话落库放 finally：正常结束、interrupt、出错、客户端断开都要留痕——
     // 尤其审批中断时，快照里必须已经包含那条带 toolCalls 的 assistant 消息，resume 才有依据可循
     try {
@@ -1614,6 +1672,11 @@ app.post('/agui', aguiRateLimit, async (req, res) => {
       const snapshot = [...(aguiMessages || []), ...runMessages]
       // state 一并落库：恢复会话时接口把它还给前端，跨轮信息不丢
       saveRun({ threadId, runId, userId, messages: snapshot, state: finalState })
+      // 自动事实抽取：fire-and-forget，不阻塞响应。
+      // 只在本轮正常结束时触发；interrupt/AbortError 的轮次信息不完整，不做抽取。
+      if (!hasError && !closed && snapshot.length) {
+        scheduleAutoExtract(userId, snapshot)
+      }
     } catch (err) {
       log.error('[threads] 会话落库失败', { threadId, runId, err: err.message })
     }
@@ -1648,7 +1711,8 @@ app.post('/agui', aguiRateLimit, async (req, res) => {
 
 
 // ========== 文件上传配置 ==========
-const MAX_FILE_SIZE = 20 * 1024 * 1024 // 单文件大小上限 10MB
+const MAX_FILE_SIZE = 20 * 1024 * 1024 // 单文件大小上限 20MB（旧注释写 10MB 与代码不符，已更正）
+const MAX_BATCH_FILES = 20 // 单次批量上传的文件数上限，防止一次请求把内存和事件循环打满
 
 // multer 以 latin1 解析文件名，中文会乱码，这里转回 utf8
 function fixFileName(name = '') {
@@ -1664,18 +1728,30 @@ const storage = multer.diskStorage({
     cb(null, Date.now() + '-' + fixFileName(file.originalname).replace(/[\\/]/g, '_'))
 })
 
+// 知识库文档的格式校验（单文件 / 批量共用），.doc 单独提示「另存为」
+function docFileFilter(req, file, cb) {
+  const ext = path.extname(file.originalname).toLowerCase()
+  if (!ALLOWED_EXTS.includes(ext)) {
+    // .doc 单独提示「另存为」：用户以为「Word 不能传」，实际只是老格式不认
+    const hint = LEGACY_EXTS.includes(ext) ? '；.doc 是 2003 之前的老格式，请用 Word 另存为 .docx 后重试' : ''
+    return cb(new Error(`不支持的文件类型：${ext || '未知'}，仅支持 ${ALLOWED_EXTS.join(' / ')}${hint}`))
+  }
+  cb(null, true)
+}
+
 const upload = multer({
   storage,
   limits: { fileSize: MAX_FILE_SIZE }, // 超过上限时 multer 中止写入并抛 LIMIT_FILE_SIZE
-  fileFilter: (req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase()
-    if (!ALLOWED_EXTS.includes(ext)) {
-      // .doc 单独提示「另存为」：用户以为「Word 不能传」，实际只是老格式不认
-      const hint = LEGACY_EXTS.includes(ext) ? '；.doc 是 2003 之前的老格式，请用 Word 另存为 .docx 后重试' : ''
-      return cb(new Error(`不支持的文件类型：${ext || '未知'}，仅支持 ${ALLOWED_EXTS.join(' / ')}${hint}`))
-    }
-    cb(null, true)
-  }
+  fileFilter: docFileFilter
+})
+
+// 批量上传：同一请求收多个文件，单文件仍受 20MB 限制，总数受 MAX_BATCH_FILES 限制。
+// 注意 multer 的 fileFilter 对 array 是"整批拒绝"——任何一个文件格式不对，整个请求 400，
+// 所以前端要先把格式校验做在前面；后端这里的部分成功语义针对的是解析/入库阶段。
+const batchUpload = multer({
+  storage,
+  limits: { fileSize: MAX_FILE_SIZE, files: MAX_BATCH_FILES },
+  fileFilter: docFileFilter
 })
 
 // 会话附件额外允许图片：图片不解析文本，直接交给视觉模型
@@ -1756,7 +1832,7 @@ async function resolveDocName(fileName, biz) {
   // 同一业务对象 = 业务标签 + 归属都一致；无主旧文档（userId undefined）与带主的新上传不算同主
   const sameOwner = sameName.some(doc =>
     doc.docType === biz.docType && doc.jobId === biz.jobId && doc.candidateId === biz.candidateId
-      && doc.userId === biz.userId
+    && doc.userId === biz.userId
   )
   if (!sameName.length || sameOwner) return fileName
 
@@ -1768,6 +1844,57 @@ async function resolveDocName(fileName, biz) {
   return `${base}-${seq}${ext}`
 }
 
+/**
+ * 单份文档的解析 + 切块 + 入库全流程，单文件接口与批量接口共用。
+ * 调用方负责：① 传已落盘的 filePath；② 业务标签的合法性校验；③ 失败时清理 filePath。
+ * 返回结构化结果，抛出的错误都是「文件本身不合适」的客户端问题（调用方按 400 处理）。
+ *
+ * 抽出来的原因：批量上传要和单文件走完全一致的解析/脱敏/切块/同名/删旧插新逻辑，
+ * 复制一份代码迟早会在某次改动里漏掉一处，导致两种上传方式结果不一致。
+ */
+async function ingestOneDocument({ filePath, uploadName, docType, jobId, candidateId, userId }) {
+  const ext = path.extname(uploadName).toLowerCase()
+  const rawText = await extractFileText(filePath, ext)
+  const chunks = splitTextIntoChunks(rawText, 800, 150)
+  if (!chunks.length) throw new Error('未能从文件中解析出文本')
+
+  // P2：同一文件所有 chunk 共用一个稳定 id，删除时按它精确匹配，不再依赖「文件名全局唯一」
+  const biz = { docType, jobId, candidateId, userId, fileId: randomUUID() }
+  // 同名不同候选人时改名，避免 deleteDocument 把别人的简历删掉
+  const fileName = await resolveDocName(uploadName, biz)
+  const renamed = fileName !== uploadName
+
+  // 先删自己可见的旧片段，再插新的：覆盖上传幂等，且删不动别人的同名文件
+  const removed = await deleteDocument(fileName, userId)
+  await batchInsertEmbedding(chunks, fileName, biz)
+
+  // 简历入库即登记候选人：listCandidates / updateCandidateStatus 都以这张表为准
+  if (docType === 'resume') {
+    await upsertCandidate({ candidateId, fileName, jobId, userId })
+  }
+
+  return {
+    filename: fileName,
+    renamed,
+    chunkCount: chunks.length,
+    removed,
+    docType,
+    jobId,
+    candidateId,
+    msg: `成功入库${chunks.length}个文本块${removed ? `，已覆盖旧片段${removed}个` : ''}${renamed ? `，同名文件已另存为「${fileName}」` : ''}`
+  }
+}
+
+// 从 FormData 普通字段解析并校验业务标签；不合法直接抛错（含中文提示，前端可直接显示）
+function parseDocBiz(body) {
+  const docType = DOC_TYPES.includes(body?.docType) ? body.docType : undefined
+  const jobId = String(body?.jobId || '').trim() || undefined
+  const candidateId = String(body?.candidateId || '').trim() || undefined
+  if (docType === 'resume' && !candidateId) throw new Error('简历必须带 candidateId（候选人标识）')
+  if (docType === 'jd' && !jobId) throw new Error('岗位 JD 必须带 jobId（岗位标识）')
+  return { docType, jobId, candidateId }
+}
+
 app.post('/api/upload-doc', upload.single('file'), async (req, res) => {
   // 提到 try 外面：校验失败时也要能拿到路径去删文件
   const filePath = req.file?.path
@@ -1775,68 +1902,23 @@ app.post('/api/upload-doc', upload.single('file'), async (req, res) => {
     if (!req.file) return res.status(400).json({ error: '请上传文件' })
 
     // multer 会把 FormData 里除文件外的普通字段放进 req.body
-    const docType = DOC_TYPES.includes(req.body?.docType) ? req.body.docType : undefined
-    const jobId = String(req.body?.jobId || '').trim() || undefined
-    const candidateId = String(req.body?.candidateId || '').trim() || undefined
-
-    // 业务约束：简历必须能对应到某个候选人，否则入库后无法按候选人隔离检索
-    if (docType === 'resume' && !candidateId) {
-      removeFileQuietly(filePath) // multer 已把文件落盘，校验失败必须清掉，否则 uploads 会攒垃圾文件
-      return res.status(400).json({ error: '简历必须带 candidateId（候选人标识）' })
-    }
-    if (docType === 'jd' && !jobId) {
-      removeFileQuietly(filePath)
-      return res.status(400).json({ error: '岗位 JD 必须带 jobId（岗位标识）' })
-    }
-
-    const uploadName = fixFileName(req.file.originalname)
-    const ext = path.extname(uploadName).toLowerCase()
-    const rawText = await extractFileText(filePath, ext)
-    const chunks = splitTextIntoChunks(rawText, 800, 150)
-    if (!chunks.length) {
-      // 解析不出文本也算失败：multer 已经把文件落盘了，不清掉就是孤儿文件
-      removeFileQuietly(filePath)
-      return res.status(400).json({ error: '未能从文件中解析出文本' })
-    }
-
-    // P2：给这份文档一个稳定唯一 id（同一文件所有 chunk 共用），删除向量片段时按它精确匹配，
-    // 不再依赖「文件名全局唯一」这个假设。randomUUID 已在文件顶部引入。
-    const biz = { docType, jobId, candidateId, userId: req.user.userId, fileId: randomUUID() }
-    // 同名不同候选人时改名，避免 deleteDocument 把别人的简历删掉
-    const fileName = await resolveDocName(uploadName, biz)
-    const renamed = fileName !== uploadName
-
-    // 同名文档重新上传时先删掉旧片段，避免向量库里出现重复内容
-    // 第二个参数圈定"只删自己可见的"：另一个用户碰巧有同名文件时，这里删不动他的
-    const removed = await deleteDocument(fileName, req.user.userId)
-    // 第三个参数就是业务标签 + 归属；userId 进 metadata 后检索/列表/删除都会按它过滤
-    await batchInsertEmbedding(chunks, fileName, biz)
-
-    // 简历入库即登记候选人：后面的 listCandidates / updateCandidateStatus 都以这张表为准
-    if (docType === 'resume') {
-      await upsertCandidate({ candidateId, fileName, jobId, userId: req.user.userId })
-    }
-
-    res.json({
-      ok: true,
-      filename: fileName,
-      // 改名要回给前端：用户看到"我传的是 简历.md，怎么变成 简历-2.md 了"得有个解释
-      renamed,
-      chunkCount: chunks.length,
-      removed,
-      docType,
-      jobId,
-      candidateId,
-      msg: `成功入库${chunks.length}个文本块${removed ? `，已覆盖旧片段${removed}个` : ''}${renamed ? `，同名文件已另存为「${fileName}」` : ''}`
+    const biz = parseDocBiz(req.body)
+    const saved = await ingestOneDocument({
+      filePath,
+      uploadName: fixFileName(req.file.originalname),
+      ...biz,
+      userId: req.user.userId
     })
+
+    res.json({ ok: true, ...saved })
     // 入库是写操作，审计要能回答"这份简历是谁什么时候传的"（覆盖上传也算一次）
     recordAudit({
       userId: req.user.userId,
       actor: req.user.username,
       ip: req.ip,
       action: 'doc.upload',
-      target: fileName,
-      detail: { docType, jobId, candidateId, chunks: chunks.length, removed, renamed }
+      target: saved.filename,
+      detail: { ...biz, chunks: saved.chunkCount, removed: saved.removed, renamed: saved.renamed }
     })
   } catch (err) {
     console.error('文档上传解析失败：', err)
@@ -1846,6 +1928,76 @@ app.post('/api/upload-doc', upload.single('file'), async (req, res) => {
     // 这类失败都是「文件本身不合适」，属于客户端问题：400 而不是 500
     res.status(400).json({ error: err.message })
   }
+})
+
+/**
+ * 批量上传：一次请求收多个文件（最多 MAX_BATCH_FILES 个），逐份独立处理。
+ *
+ * 设计要点（部分成功语义）：
+ *   ① 单个文件解析/入库失败只记进该文件的 results 项，不影响其他文件——传 10 篇里有 1 篇
+ *      是加密 docx，其余 9 篇仍要正常入库，不能整批回滚。
+ *   ② 失败文件的落盘原件立刻清掉，不留孤儿；成功的保留（与单文件接口一致）。
+ *   ③ multer 的 fileFilter 是"整批拒绝"——任何一个文件格式不对，整个请求在中间件层 400，
+ *      那些已经落盘的文件不会进路由 try/catch，所以这里用包装中间件兜底清理 req.files。
+ *   ④ 解析/embedding 是重活，串行 await 而非 Promise.all：一次批量可能十几篇、每篇几十块，
+ *      并发会把 embedding worker 池和向量库的串行写队列同时打满，反而更慢还可能踩 SQLite 锁。
+ */
+const uploadDocsFiles = (req, res, next) => {
+  batchUpload.array('files', MAX_BATCH_FILES)(req, res, (err) => {
+    if (!err) return next()
+    // 整批被拒时 req.files 里可能已有部分落盘文件，必须清掉
+    for (const f of req.files || []) removeFileQuietly(f.path)
+    if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+      return res.status(413).json({ error: `有文件超过大小限制（${MAX_FILE_SIZE / 1024 / 1024}MB）` })
+    }
+    if (err instanceof multer.MulterError && err.code === 'LIMIT_UNEXPECTED_FILE') {
+      return res.status(400).json({ error: `单次最多上传 ${MAX_BATCH_FILES} 个文件` })
+    }
+    return res.status(400).json({ error: err.message })
+  })
+}
+
+app.post('/api/upload-docs', uploadDocsFiles, async (req, res) => {
+  const files = req.files || []
+  if (!files.length) return res.status(400).json({ error: '请上传文件' })
+
+  let biz
+  try {
+    biz = parseDocBiz(req.body) // 业务标签对所有文件一致，校验一次即可
+  } catch (err) {
+    for (const f of files) removeFileQuietly(f.path)
+    return res.status(400).json({ error: err.message })
+  }
+
+  const results = []
+  for (const file of files) {
+    const uploadName = fixFileName(file.originalname)
+    try {
+      const saved = await ingestOneDocument({ filePath: file.path, uploadName, ...biz, userId: req.user.userId })
+      results.push({ ok: true, originalName: uploadName, ...saved })
+      recordAudit({
+        userId: req.user.userId,
+        actor: req.user.username,
+        ip: req.ip,
+        action: 'doc.upload',
+        target: saved.filename,
+        detail: { ...biz, chunks: saved.chunkCount, removed: saved.removed, renamed: saved.renamed, batch: true }
+      })
+    } catch (err) {
+      console.error(`[batch upload] 「${uploadName}」入库失败：`, err.message)
+      removeFileQuietly(file.path)
+      results.push({ ok: false, originalName: uploadName, error: err.message })
+    }
+  }
+
+  const succeeded = results.filter(r => r.ok).length
+  res.json({
+    ok: true,
+    total: results.length,
+    succeeded,
+    failed: results.length - succeeded,
+    results
+  })
 })
 
 // 文档列表：按文件名聚合，前端左侧文档栏使用。只列当前用户可见的
@@ -2067,18 +2219,25 @@ app.post('/v1/chat/completions', requireAuth, compatRateLimit, async (req, res) 
     if (!res.writableEnded) abortController.abort()
   })
 
+  // 看门狗清理函数要跨 try/catch/finally 可见，提到外层声明
+  let cleanupWatchdog = null
   try {
-    const { result, meta } = prepareChatStream({
+    // 记忆上下文：核心记忆全量 + 一般记忆按当前问题向量检索（与 /agui 同一套逻辑）
+    const memoryContext = await buildMemoryContext(userId, '', messages)
+    const prepared = prepareChatStream({
       messages,
       systemPrompt: systemText || undefined, // OpenAI 的 system 消息 → AI SDK 的 instructions
       sessionId,
       userId, // API Key 绑定了 userId：记忆注入与 remember 工具同样生效
+      memoryContext, // 预构建的记忆上下文（不传则回落全量注入）
       model: requestedModel, // 认识的 model 才用，不认识的已在上方被丢弃
       thinking, // x_thinking / reasoning_effort 推导出的开关
       tools,
       abortSignal: abortController.signal,
       logTag: 'openai'
     })
+    const { result, meta } = prepared
+    cleanupWatchdog = prepared.cleanupWatchdog
 
     // ===== 3a. 流式：按 OpenAI chunk 格式逐段下发 =====
     if (stream) {
@@ -2151,6 +2310,14 @@ app.post('/v1/chat/completions', requireAuth, compatRateLimit, async (req, res) 
       usage,
       steps: await result.steps.then(s => s.length).catch(() => 1)
     })
+    // 自动事实抽取：与 /agui 一致，fire-and-forget。
+    // /v1 没有自己的会话历史，用本次请求 messages + 最终回答拼一个临时数组。
+    if (!res.destroyed && Array.isArray(messages) && messages.length) {
+      const replyText = await result.text.catch(() => '')
+      if (replyText) {
+        scheduleAutoExtract(userId, [...messages, { role: 'assistant', content: replyText }])
+      }
+    }
   } catch (err) {
     console.error('[openai] 生成失败', err)
     // 已经开始流式后才发现错误没法改状态码，只能按 OpenAI 惯例在流里发一帧错误再收尾
@@ -2161,6 +2328,9 @@ app.post('/v1/chat/completions', requireAuth, compatRateLimit, async (req, res) 
     } else {
       res.status(500).json({ error: { message: err.message, type: 'server_error' } })
     }
+  } finally {
+    // 清理空闲看门狗计时器：正常/超时/报错/客户端断开都要清，避免请求间累积 timer
+    if (typeof cleanupWatchdog === 'function') cleanupWatchdog()
   }
 })
 
@@ -2259,6 +2429,14 @@ app.get('/api/usage', (req, res) => {
 // 三个接口覆盖 admin 最核心的三种"俯视"需求：有哪些人、全体审计、全体成本。
 // 都要求 authType === 'session'：管理动作必须可追溯到"浏览器里的那个人"，
 // API Key 即使是 admin 签发的也不给管理权限——key 泄露的爆炸半径由此封顶。
+
+// ===== 租户管理（多租户阶段 2a）=====
+// 三层闸门：requireAuth（已登录）→ requireAdmin（平台管理员）→ requireDefaultTenant（默认租户上下文）。
+// 再加 authType='session' 与现有 admin 接口一致：管理动作必须是浏览器里的人，API Key 不给权限。
+app.use('/api/admin/tenants', requireAuth, requireAdmin, requireDefaultTenant, (req, res, next) => {
+  if (req.user.authType !== 'session') return res.status(403).json({ error: '管理操作请用网页登录后进行' })
+  next()
+}, tenantAdminRouter)
 
 // 用户列表：含每人用量汇总（JOIN 一次拿齐，前端管理页一屏看完）
 app.get('/api/admin/users', requireAuth, requireAdmin, (req, res) => {
@@ -2441,7 +2619,7 @@ app.post('/api/session-files/upload', uploadSessionFile, async (req, res) => {
     // 删除 multer 的临时上传原件：解析出的文本块与向量已由 session-files-store 落到
     // uploads/session-files/<fileId>.json，图片本体已由 image-store 落到 data/images，
     // 这份临时文件不再有用（改造前它是唯一副本，删掉就等于把内存之外的数据全清了）。
-    if (req.file?.path) fs.promises.unlink(req.file.path).catch(() => {})
+    if (req.file?.path) fs.promises.unlink(req.file.path).catch(() => { })
   }
 })
 // 删除会话中的一个附件
@@ -2503,9 +2681,17 @@ app.use((err, req, res, next) => {
 const server = app.listen(PORT, () => { // 启动 HTTP 服务并监听端口
   markReady() // P1：listen 成功后健康检查才返回 200，关停时再置回 503
   log.info(`服务启动 http://localhost:${PORT}`, { port: PORT, node: process.version })
+  // 离线体检：启动时就明确当前检索模式，避免"上线后第一次检索才发现没模型"的现场排障。
+  // 这是三层方案的第③层——自检结果同时进 /api/health 的 retrievalMode 字段。
+  log.info('[embedding] 检索模式：' + require('./rag-vector').describeEmbeddingMode())
   // 可选预热：embedding 模型首次加载要下载几百 MB，让第一个用户等太久。
   // 默认关（省内存），云上设 WARMUP_EMBEDDING=1 才在后台预热，且不阻塞健康检查。
-  if (process.env.WARMUP_EMBEDDING === '1') {
+  //
+  // 预热走 worker 线程：worker 里加载模型，主线程不参与推理，
+  // 预热期间事件循环依然可用（这正是把推理挪出主线程的意义）。
+  // bm25-only 模式（没模型、禁下载）跳过预热：getEmbedding 会直接返回零向量，
+  // 起 worker 只会立即失败并记一条无意义的告警。
+  if (process.env.WARMUP_EMBEDDING === '1' && require('./rag-vector').getEmbeddingMode() === 'vector') {
     require('./rag-vector').getEmbedding('预热')
       .then(() => log.info('[warmup] embedding 模型已就绪'))
       .catch(err => log.warn('[warmup] 模型预热失败，将在首次检索时重试', { error: err?.message }))
