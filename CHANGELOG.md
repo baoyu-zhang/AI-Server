@@ -10,6 +10,23 @@
 
 ### 新增
 
+- **场景插件化：底座与业务解耦，换场景不用重装底座**：
+  - 新增 `server/scenario-registry.js` 场景注册表：业务字段名、允许的文档类型、
+    必填业务 id、实体/参照字段全部由场景声明，检索层改为白名单驱动
+    （`rag-vector.js` 不再硬编码业务字段名）。
+  - 业务工具从 `server/index.js` 抽出为 `server/scenario-tools/<场景id>/` 插件，
+    底座只负责通用工具 + 加载当前场景插件；插件契约：`serverTools` / `approvalTools` /
+    `approvalMessage` / `executeApproval` / `onDocumentIngested` / `routes`。
+  - 切换场景只需一个环境变量 `SCENARIO=recruitment|contract`，默认 `recruitment`
+    与改造前行为一致；`/api/health` 新增 `scenario` 字段返回当前生效场景，
+    启动日志新增 `[scenario]` 行。
+  - 新增合同条款审查场景 `server/scenario-tools/contract/`：三服务端工具 + 审批工具 +
+    五维度 RUBRIC（付款 25 / 责任 25 / 期限 20 / 知识产权 15 / 争议 15）+ 合同状态机。
+  - 验证：`test:scenario` 26/26（含源码级断言——底座不得再出现招聘符号）、
+    `test:contract` 23/23、`test:e2e-scenario` 43/43（真实起服务走 AG-UI 对话链路）；
+    回归 tenant-isolation 15/15、async-context 13/13、model-provider 11/11、weather 8/8。
+  - 交付手册新增第 8 章「场景可插拔」，两份 `.env.example` 补 `SCENARIO` 配置说明。
+
 - **租户级每日 Token 配额（套餐层）**：
   - 限额存租户注册表（`tenant.setTenantLimits`，`limits.dailyTokens`），
     检查直接 SUM 租户库 `model_usage` 当日总量——分库后天然按租户聚合，无需另建台账。
@@ -27,6 +44,14 @@
     拦截，真权限在服务端 `requireDefaultTenant`。
 
 ### 修复
+
+- **合同审查的反幻觉机制差点是假的**：`verifyEvidence` 原做「归一化后 includes 完全相等」，
+  模型摘录句子时会补句号（原文为逗号），导致真证据被判为「无法在原文核实」而强制降为 0 分；
+  而编造的证据同样匹配不上原文，得到的待遇一样（都记 0 分）——
+  等于合规合同与编造证据拿到同样的分，机制等于失效。
+  改为允许首尾标点差异（含省略号）、中间内容仍须逐字一致，同一份合同得分由 35 升至 75。
+  教训：任何「模型输出 vs 原文比对」的反幻觉设计，都必须专门测「真证据但格式有微小差异」这一条；
+  只测「假证据被拦住」会误以为机制有效（真证据被误杀时分数均匀偏低，不报错，测试全绿）。
 
 - **备份漏掉租户数据**：`backup.js` 的 INCLUDE_DIRS 默认不含 `tenants/` 目录，
   `tenants.json` 注册表也不在归档里——此前多租户库丢失无法恢复，且恢复后所有租户

@@ -35,6 +35,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { PATHS } = require('./paths')
 const { getLicensePublic } = require('./license')
+const { describeScenario } = require('./scenario-registry')
 
 /**
  * 默认品牌：既是「没配文件时的可用产品」，也是字段结构的活文档。
@@ -160,11 +161,11 @@ function loadBranding() {
   return cache
 }
 
-/** 返回公开的品牌信息（含脱敏后的许可状态）。首次调用时懒加载。 */
+/** 返回公开的品牌信息（含脱敏后的许可状态与当前业务场景）。首次调用时懒加载。 */
 function getBranding() {
   const base = cache || loadBranding()
   // 每次响应都重新取许可状态：到期是按时间推进的，不能缓存成启动那一刻的快照。
-  return { ...base, license: getLicensePublic() }
+  return { ...base, license: getLicensePublic(), scenario: describeScenario() }
 }
 
 /** 重新读取磁盘上的配置文件；返回最新的公开品牌信息 */

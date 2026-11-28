@@ -295,7 +295,7 @@ import { ref, computed, reactive, watch, nextTick, onMounted, onUnmounted } from
 import { useMediaQuery } from '@vueuse/core'
 import { useRouter } from 'vue-router'
 // 第二阶段：品牌单例。窄屏顶栏不再写死「知识库助手」，改由数据卷里的 branding.json 决定
-import { branding, term } from '../config/branding'
+import { branding, term, isRecruitmentScenario } from '../config/branding'
 // 引入聊天 store（管理消息列表、loading 状态等）
 import { useChatStore, USER_META, ASSISTANT_META, isPlanState, setAuthResetHandler } from '../store/chat'
 // AG-UI 事件里的消息 / 中断类型（真正的请求由 chatEngine 发出）
@@ -341,7 +341,7 @@ const docDrawerVisible = ref(false)
 type PanelValue = 'docs' | 'candidates' | 'memory'
 const panelOptions = computed(() => {
   const items: { value: PanelValue; label: string }[] = [{ value: 'docs', label: '文档' }]
-  if (branding.panels.candidates) items.push({ value: 'candidates', label: term('candidate') })
+  if (branding.panels.candidates && isRecruitmentScenario()) items.push({ value: 'candidates', label: term('candidate') })
   items.push({ value: 'memory', label: '记忆' })
   return items
 })

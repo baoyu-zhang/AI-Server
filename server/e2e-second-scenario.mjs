@@ -400,6 +400,22 @@ try {
     !(health.scenario?.bizFields || []).includes('candidateId'))
   check('启动日志声明了合同场景', /生效场景：合同条款审查/.test(serverLog))
 
+  // branding 接口也要带上场景：前端靠它决定渲染哪些业务面板
+  const brandingRes = await api('/api/branding')
+  const branding = await brandingRes.json()
+  check('branding 接口无需登录即可读', brandingRes.ok)
+  check('branding.scenario.id 是 contract', branding?.scenario?.id === 'contract', `实际 ${branding?.scenario?.id}`)
+  check('branding.scenario 带文档类型中文标签',
+    branding?.scenario?.docTypeLabels?.contract === '合同正文',
+    `实际 ${JSON.stringify(branding?.scenario?.docTypeLabels)}`)
+  check('branding.scenario 带业务接口路径（前端不硬编码 URL）',
+    branding?.scenario?.entityEndpoint === '/api/contracts' &&
+    branding?.scenario?.referenceEndpoint === '/api/standards',
+    `实际 ${branding?.scenario?.entityEndpoint} / ${branding?.scenario?.referenceEndpoint}`)
+  check('branding.scenario 带必填规则（前端不硬编码校验表）',
+    branding?.scenario?.required?.contract === 'contractId',
+    `实际 ${JSON.stringify(branding?.scenario?.required)}`)
+
   // 工具清单：合同场景的工具在，招聘场景的不在
   const tools = health.tools || []
   check('工具清单含 listContracts', tools.includes('listContracts'), `实际 ${tools.join(',')}`)
@@ -577,6 +593,14 @@ try {
     || (await import('./scenario-tools/recruitment.js'))
   check('招聘插件工具仍完整', ['listCandidates', 'listJobs', 'scoreResumeAgainstJD']
     .every(t => typeof rPlugin.serverTools({ userId: 'u', sessionId: 's' })[t] === 'object'))
+  // 切回默认场景后，branding 下发的场景也要跟着变回招聘——
+  // 前端靠这个字段决定渲染候选人面板，下发错了前端会渲染出空面板。
+  const rBrand = (await import('./branding.js')).getBranding()
+  check('branding.scenario 切回后是 recruitment', rBrand?.scenario?.id === 'recruitment',
+    `实际 ${rBrand?.scenario?.id}`)
+  check('branding.scenario 的业务接口也切回招聘路径',
+    rBrand?.scenario?.entityEndpoint === '/api/candidates',
+    `实际 ${rBrand?.scenario?.entityEndpoint}`)
 
 } catch (err) {
   failed++

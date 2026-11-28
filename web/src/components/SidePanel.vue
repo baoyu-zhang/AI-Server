@@ -9,8 +9,12 @@
       <t-tab-panel value="docs" label="文档">
         <DocPanel ref="docRef" @changed="onDocsChanged" />
       </t-tab-panel>
-      <!-- 行业皮肤：非 HR 场景在 branding.json 设 panels.candidates=false 即可整块隐藏 -->
-      <t-tab-panel v-if="branding.panels.candidates" value="candidates" :label="term('candidate')">
+      <!--
+        业务面板按场景渲染：招聘场景显示「候选人」页签（/api/candidates 等接口存在）；
+        别的场景那个接口根本不存在，硬渲染只会 404 + 空白。
+        客户也可以在 branding.json 里设 panels.candidates=false 主动隐藏。
+      -->
+      <t-tab-panel v-if="showCandidates" value="candidates" :label="term('candidate')">
         <CandidatePanel ref="candRef" @ask="forwardAsk" />
       </t-tab-panel>
       <!-- 记忆是 AI 在对话里自动追加的，留在聊天页才能立刻看到刚记住的事实 -->
@@ -22,15 +26,19 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { ref, watch, computed } from 'vue'
 import DocPanel from './DocPanel.vue'
 import CandidatePanel from './CandidatePanel.vue'
 import MemoryPanel from './MemoryPanel.vue'
-import { branding, term } from '../config/branding'
+import { branding, term, isRecruitmentScenario } from '../config/branding'
 
 // 候选人面板的「评估 / 改状态」不自己发请求，而是让上层往对话里发一句话——
 // 这样改状态仍走 interrupt 审批，不会出现「界面上点一下就把人淘汰了」的旁路。
 const emit = defineEmits<{ ask: [text: string] }>()
+
+// 业务面板的显示条件：场景是招聘，且客户没在 branding.json 里关掉。
+// 两个条件都要——branding 是异步加载的，场景信息晚到时这里会先 false 再变 true。
+const showCandidates = computed(() => branding.panels.candidates && isRecruitmentScenario())
 
 /**
  * 导航在 ChatView 顶部的面板切换器，这里只渲染当前面板；

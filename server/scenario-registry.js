@@ -52,6 +52,18 @@ const SCENARIOS = {
     label: '招聘简历初筛',
     bizFields: ['jobId', 'candidateId'],
     docTypes: ['resume', 'jd', 'policy', 'other'],
+    // 中文标签：前端下拉框直接用，避免前端再维护一份「枚举 → 显示名」的映射
+    docTypeLabels: {
+      resume: '简历',
+      jd: '岗位 JD',
+      policy: '公司制度 / 规范',
+      other: '其他文档'
+    },
+    // 业务 id 字段的显示名，前端表单提示用
+    bizFieldLabels: {
+      candidateId: '候选人标识',
+      jobId: '岗位标识'
+    },
     required: {
       resume: 'candidateId',
       jd: 'jobId'
@@ -64,7 +76,14 @@ const SCENARIOS = {
     // （简历也可以标 jobId 表示"投的是这个岗"，不排除的话一个岗位的片段数会混进几十段简历正文）
     entityDocType: 'resume',
     // 对照物的文档类型
-    referenceDocType: 'jd'
+    referenceDocType: 'jd',
+    // 业务接口路径：前端据此拉实体清单，不用把 /api/candidates 写死在组件里。
+    // 插件提供的路由由 scenario-tools/recruitment.js 注册。
+    entityEndpoint: '/api/candidates',
+    referenceEndpoint: '/api/jobs',
+    // 实体清单里返回的展示字段名（前端按这两个字段取值渲染下拉项）
+    entityLabelField: 'name',
+    referenceLabelField: 'jobId'
   },
 
   contract: {
@@ -73,6 +92,16 @@ const SCENARIOS = {
     // 关键差异：业务字段名与招聘完全不同，证明字段是可配置的而非写死的
     bizFields: ['contractId', 'clauseId'],
     docTypes: ['contract', 'standard', 'policy', 'other'],
+    docTypeLabels: {
+      contract: '合同正文',
+      standard: '标准模板 / 审查基准',
+      policy: '制度 / 规范',
+      other: '其他文档'
+    },
+    bizFieldLabels: {
+      contractId: '合同标识',
+      clauseId: '条款 / 模板标识'
+    },
     required: {
       contract: 'contractId'
     },
@@ -83,7 +112,11 @@ const SCENARIOS = {
     // （合同正文也可能带 clauseId，不排除的话一个模板的"片段数"里会混进几十段合同正文）
     entityDocType: 'contract',
     // 对照物类型 = 'standard'
-    referenceDocType: 'standard'
+    referenceDocType: 'standard',
+    entityEndpoint: '/api/contracts',
+    referenceEndpoint: '/api/standards',
+    entityLabelField: 'name',
+    referenceLabelField: 'clauseId'
   }
 }
 
@@ -171,6 +204,17 @@ function describeScenario() {
     label: s.label,
     bizFields: [...s.bizFields],
     docTypes: [...s.docTypes],
+    // 中文标签一并下发：前端不必再维护一份「枚举 → 显示名」映射，
+    // 换场景时前端零改动就能显示正确的下拉项。
+    docTypeLabels: { ...(s.docTypeLabels || {}) },
+    bizFieldLabels: { ...(s.bizFieldLabels || {}) },
+    // 哪些文档类型必须带哪个业务 id：前端据此决定显示哪个必填输入框
+    required: { ...(s.required || {}) },
+    // 业务接口路径：前端不硬编码 URL，换场景不用改前端代码
+    entityEndpoint: s.entityEndpoint || '',
+    referenceEndpoint: s.referenceEndpoint || '',
+    entityLabelField: s.entityLabelField || 'name',
+    referenceLabelField: s.referenceLabelField || s.referenceField,
     entityField: s.entityField,
     referenceField: s.referenceField
   }

@@ -46,6 +46,29 @@ export interface LicensePublic {
   blocked: boolean
 }
 
+/**
+ * 当前生效的业务场景（后端 scenario-registry 下发）。
+ *
+ * 前端用它决定「业务面板要不要渲染」：招聘场景渲染候选人页签，
+ * 合同场景那个页签不该出现——它的接口根本不存在，硬渲染只会 404。
+ * 后端没返回时按 recruitment 处理（默认值），保证旧后端不崩。
+ */
+export interface ScenarioInfo {
+  id: string
+  label: string
+  bizFields: string[]
+  docTypes: string[]
+  docTypeLabels: Record<string, string>
+  bizFieldLabels: Record<string, string>
+  required: Record<string, string>
+  entityEndpoint: string
+  referenceEndpoint: string
+  entityLabelField: string
+  referenceLabelField: string
+  entityField: string
+  referenceField: string
+}
+
 export interface Branding {
   productName: string
   shortName: string
@@ -63,6 +86,7 @@ export interface Branding {
   terminology: Terminology
   panels: { candidates: boolean }
   license: LicensePublic
+  scenario: ScenarioInfo
 }
 
 /** 与 server/branding.js 的 DEFAULT_BRANDING 保持一致：后端没响应时用这份 */
@@ -82,6 +106,21 @@ export const DEFAULT_BRANDING: Branding = {
   privacyUrl: '',
   terminology: { candidate: '候选人', resume: '简历', job: '岗位 JD', knowledge: '知识库文档' },
   panels: { candidates: true },
+  scenario: {
+    id: 'recruitment',
+    label: '招聘简历初筛',
+    bizFields: ['jobId', 'candidateId'],
+    docTypes: ['resume', 'jd', 'policy', 'other'],
+    docTypeLabels: { resume: '简历', jd: '岗位 JD', policy: '公司制度 / 规范', other: '其他文档' },
+    bizFieldLabels: { candidateId: '候选人标识', jobId: '岗位标识' },
+    required: { resume: 'candidateId', jd: 'jobId' },
+    entityEndpoint: '/api/candidates',
+    referenceEndpoint: '/api/jobs',
+    entityLabelField: 'name',
+    referenceLabelField: 'jobId',
+    entityField: 'candidateId',
+    referenceField: 'jobId'
+  },
   license: {
     installed: false,
     status: 'none',
@@ -106,7 +145,7 @@ export const branding = reactive<Branding>({
 })
 
 // 与后端同样的白名单。顺序无关，只是明确「除了这些字段一律不接收」。
-const TEXT_FIELDS: (keyof Omit<Branding, 'terminology' | 'panels' | 'license'>)[] = [
+const TEXT_FIELDS: (keyof Omit<Branding, 'terminology' | 'panels' | 'license' | 'scenario'>)[] = [
   'productName', 'shortName', 'companyName', 'tagline',
   'loginTitle', 'loginSubtitle', 'registerSubtitle', 'footer',
   'logoUrl', 'faviconUrl', 'supportUrl', 'termsUrl', 'privacyUrl'
@@ -116,6 +155,17 @@ const LICENSE_FIELDS: (keyof LicensePublic)[] = [
   'installed', 'status', 'enforce', 'customer', 'edition',
   'seats', 'usedSeats', 'expiresAt', 'daysLeft', 'message', 'blocked'
 ]
+
+/**
+ * 当前场景是不是招聘场景。
+ *
+ * 决定「候选人」业务面板渲不渲染：招聘场景有 /api/candidates、/api/jobs 这些接口，
+ * 别的场景没有，硬渲染只会 404 + 一片空白。
+ * branding.scenario 是后端下发的真值；未加载成功时保持默认 recruitment。
+ */
+export function isRecruitmentScenario(): boolean {
+  return branding.scenario.id === 'recruitment'
+}
 
 /** 读取一个术语；字典缺项时回退默认值，界面不会出现 undefined */
 export function term(key: keyof Terminology): string {
@@ -181,6 +231,37 @@ export async function loadBranding(): Promise<void> {
       }
       // 服务端已按字段白名单输出，这里再挡一道：以后加内部字段也不会渗进 UI 状态
       Object.assign(branding.license, pickedLicense)
+    }
+    const scenario = src.scenario
+    if (scenario && typeof scenario === 'object') {
+      const sc = scenario as Record<string, unknown>
+      // 只认后端真的下发了 id 才切场景：字段缺失就保持默认的 recruitment，
+      // 免得旧后端没这个字段时前端把业务面板全藏了。
+      if (typeof sc.id === 'string' && sc.id) {
+        branding.scenario.id = sc.id
+        if (typeof sc.label === 'string' && sc.label) branding.scenario.label = sc.label
+        if (Array.isArray(sc.bizFields)) {
+          branding.scenario.bizFields = sc.bizFields.filter((v): v is string => typeof v === 'string')
+        }
+        if (Array.isArray(sc.docTypes)) {
+          branding.scenario.docTypes = sc.docTypes.filter((v): v is string => typeof v === 'string')
+        }
+        for (const key of ['entityField', 'referenceField', 'entityEndpoint', 'referenceEndpoint',
+          'entityLabelField', 'referenceLabelField'] as const) {
+          const value = sc[key]
+          if (typeof value === 'string' && value) branding.scenario[key] = value
+        }
+        for (const key of ['docTypeLabels', 'bizFieldLabels', 'required'] as const) {
+          const value = sc[key]
+          if (value && typeof value === 'object') {
+            const picked: Record<string, string> = {}
+            for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+              if (typeof v === 'string') picked[k] = v
+            }
+            Object.assign(branding.scenario[key], picked)
+          }
+        }
+      }
     }
     applyDocumentMeta()
   } catch (err) {

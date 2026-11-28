@@ -15,28 +15,34 @@
     <div class="doc-upload">
       <div class="doc-upload__fields">
         <t-select v-model="docType" :options="docTypeOptions" size="small" :popup-props="{ attach: 'body' }" />
-        <!-- 简历必须落到某个候选人身上，否则入库后无法按人隔离检索，服务端会直接 400 -->
+        <!--
+          业务 id 输入：完全由后端场景驱动。
+          招聘场景是「候选人标识（简历必填）」+「岗位标识（JD 必填）」；
+          合同场景是「合同标识（合同必填）」。前端不写死字段名与必填规则。
+        -->
         <t-select
-          v-if="docType === 'resume'"
-          v-model="candidateId"
-          :options="candidateOptions"
+          v-if="requiredField"
+          :key="`entity-${requiredField}`"
+          v-model="bizValues[requiredField]"
+          :options="entityOptions"
           size="small"
           filterable
           creatable
           clearable
-          :placeholder="`${term('candidate')}标识（必填，可新建）`"
+          :placeholder="`${branding.scenario.bizFieldLabels[requiredField] || requiredField}（必填，可新建）`"
           :popup-props="{ attach: 'body' }"
         />
-        <!-- JD 必须落到某个岗位上；简历也允许标岗位，表示"投的是这个岗" -->
+        <!-- 对照物（如简历标岗位、合同标模板）：非必填，但能给就用 -->
         <t-select
-          v-if="docType === 'jd' || docType === 'resume'"
-          v-model="jobId"
-          :options="jobOptions"
+          v-if="referenceField"
+          :key="`reference-${referenceField}`"
+          v-model="bizValues[referenceField]"
+          :options="referenceOptions"
           size="small"
           filterable
           creatable
           clearable
-          :placeholder="docType === 'jd' ? `${term('job')}标识（必填，可新建）` : '应聘岗位（选填）'"
+          :placeholder="`${branding.scenario.bizFieldLabels[referenceField] || referenceField}（选填）`"
           :popup-props="{ attach: 'body' }"
         />
       </div>
@@ -72,10 +78,10 @@
             <div class="doc-item__name" :title="doc.fileName">{{ doc.fileName }}</div>
             <div class="doc-item__meta">
               {{ doc.chunkCount }} 个片段
-              <!-- 业务标签：排查"为什么搜不到这个人"时，第一眼看的就是这里有没有 candidateId -->
+              <!-- 业务标签：排查"为什么搜不到这份文档"时，第一眼看的就是这里有没有业务 id -->
               <span v-if="doc.docType" class="doc-item__tag">{{ docTypeLabel(doc.docType) }}</span>
-              <span v-if="doc.candidateId" class="doc-item__tag is-biz">{{ doc.candidateId }}</span>
-              <span v-if="doc.jobId" class="doc-item__tag is-biz">{{ doc.jobId }}</span>
+              <!-- 业务 id 标签按场景字段渲染：招聘显示候选人/岗位，合同显示合同/模板 -->
+              <span v-for="tag in bizTagsOf(doc)" :key="tag" class="doc-item__tag is-biz">{{ tag }}</span>
             </div>
           </div>
           <t-popconfirm
@@ -103,22 +109,24 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, reactive } from 'vue'
 import { MessagePlugin } from 'tdesign-vue-next'
 import { DeleteIcon, FileIcon, RefreshIcon, UploadIcon } from 'tdesign-icons-vue-next'
 import { authHeaders, clearAuth } from '../api/auth'
-// 第二阶段：上传区的业务标签用术语字典渲染；value 枚举保持原样，见下方 computed 的说明
-import { term } from '../config/branding'
+// 第二阶段：上传区的业务标签用术语字典渲染；value 枚举保持原样，见下方 computed 的说明。
+// 场景化后文档类型与业务字段由后端场景下发，这里用 branding 读场景配置。
+import { branding } from '../config/branding'
 
-// 文档条目：后端按 fileName 聚合后的结果，业务标签可能为空（历史语料没有）
+// 文档条目：后端按 fileName 聚合后的结果，业务标签可能为空（历史语料没有）。
+// 业务字段名随场景变化（招聘 candidateId/jobId，合同 contractId/clauseId），
+// 所以用索引签名而不是写死两个可选字段。
 interface DocItem {
   fileName: string
   fileId?: string // 新版本后端会回传文件 id；旧缓存/老语料可能没有，删文档时要能回落
   chunkCount: number
   createdAt?: number
   docType?: string
-  jobId?: string
-  candidateId?: string
+  [bizField: string]: unknown
 }
 
 // 上传后通知外层刷新候选人面板
@@ -146,28 +154,63 @@ const uploadProgress = ref('')
 // ========== 上传时的业务标签 ==========
 // 为什么这三个字段放在上传前而不是上传后补：metadata 只在入库那一刻写进去，
 // 补标签要删了重传。字段少、语义清楚，前置填一次成本最低。
+//
+// 注意：这里的字段名（candidateId / jobId）是**招聘场景**的。
+// 换场景（如合同审查）时字段名会变，见下方场景驱动的改造：
+// 业务 id 的字段名、哪些文档类型必填、必填项的显示名，全部由后端场景下发，
+// 前端不再把招聘字段写死。
 type DocType = 'resume' | 'jd' | 'policy' | 'other'
 const docType = ref<DocType>('resume')
-const candidateId = ref('')
-const jobId = ref('')
 const candidateOptions = ref<{ label: string; value: string }[]>([])
 const jobOptions = ref<{ label: string; value: string }[]>([])
+
+// 场景下发的业务 id 值（键是字段名，值是用户填的 id）
+const bizValues = reactive<Record<string, string>>({})
 
 // 第二阶段：业务类型的**显示名**改成从术语字典取，且必须是 computed ——
 // 品牌配置是启动后异步到达的响应式对象，写成模块级常量就永远停在默认值了。
 // 注意 value（'resume' / 'jd' / 'policy'）是后端数据模型的枚举，绝不能跟着改：
 // 改了会让上传的 metadata 与检索 filter 全部对不上，属于真 bug 而不是皮肤问题。
-const docTypeOptions = computed(() => [
-  { label: term('resume'), value: 'resume' },
-  { label: term('job'), value: 'jd' },
-  { label: '公司制度 / 规范', value: 'policy' },
-  { label: '其他文档', value: 'other' }
-])
+//
+// 场景化后：文档类型清单由后端场景下发（recruitment 是 resume/jd/policy/other，
+// contract 是 contract/standard/policy/other），显示名也由后端给，
+// 前端不再硬编码任何一份枚举表。
+const docTypeOptions = computed(() => branding.scenario.docTypes.map(type => ({
+  label: branding.scenario.docTypeLabels[type] || type,
+  value: type
+})))
 const docTypeLabel = (type?: string) => {
   if (!type) return ''
   const hit = docTypeOptions.value.find(o => o.value === type)
   return hit ? hit.label : type
 }
+
+// 文档条目上的业务 id 标签：按当前场景声明的业务字段逐个取值。
+// 场景决定显示哪些字段（招聘：候选人/岗位；合同：合同/模板），
+// 没有值的字段不显示——历史语料可能没打业务标签。
+function bizTagsOf(doc: DocItem): string[] {
+  const tags: string[] = []
+  for (const field of branding.scenario.bizFields) {
+    const value = doc[field]
+    if (typeof value === 'string' && value) tags.push(value)
+  }
+  return tags
+}
+
+// 当前文档类型是否必填某个业务 id，以及必填的是哪个字段
+const requiredField = computed(() => branding.scenario.required[docType.value] || '')
+// 对照物字段（次实体）：招聘是 jobId，合同是 clauseId。
+// 必填字段与对照物字段是同一个时（合同场景 contract 必填 contractId，
+// clauseId 只是对照）不会重复渲染——渲染条件是「不是必填字段」或「不同于必填字段」。
+const referenceField = computed(() => {
+  const ref = branding.scenario.referenceField
+  if (!ref) return ''
+  return ref === requiredField.value ? '' : ref
+})
+// 实体（主对象）下拉：招聘是候选人，合同是合同
+const entityOptions = computed(() => candidateOptions.value)
+// 对照物下拉：招聘是岗位，合同是标准模板
+const referenceOptions = computed(() => jobOptions.value)
 
 const totalChunks = computed(() => documents.value.reduce((sum, doc) => sum + doc.chunkCount, 0))
 
@@ -196,35 +239,43 @@ async function loadDocuments() {
   }
 }
 
-// 拉取候选人 / 岗位候选：让"给谁传简历"选得出来，而不是逼用户背 id
+// 拉取实体清单 / 对照物清单：让"给谁传文档"选得出来，而不是逼用户背 id。
+// 接口路径由后端场景下发（recruitment 是 /api/candidates + /api/jobs，
+// contract 是 /api/contracts + /api/standards），前端不硬编码。
 async function loadOptions() {
+  const entityEndpoint = branding.scenario.entityEndpoint
+  const referenceEndpoint = branding.scenario.referenceEndpoint
+  if (!entityEndpoint || !referenceEndpoint) return
   try {
-    const [candidateRes, jobRes] = await Promise.all([
-      request<{ data: { candidateId: string; name: string }[] }>('/api/candidates'),
-      request<{ data: { jobId: string }[] }>('/api/jobs')
+    const [entityRes, referenceRes] = await Promise.all([
+      request<{ data: Record<string, string>[] }>(entityEndpoint),
+      request<{ data: Record<string, string>[] }>(referenceEndpoint)
     ])
-    candidateOptions.value = (candidateRes.data || []).map(item => ({
-      label: `${item.name}（${item.candidateId}）`,
-      value: item.candidateId
+    const entityKey = branding.scenario.entityField
+    const referenceKey = branding.scenario.referenceField
+    const entityLabelKey = branding.scenario.entityLabelField
+    const referenceLabelKey = branding.scenario.referenceLabelField
+    candidateOptions.value = (entityRes.data || []).map(item => ({
+      label: item[entityLabelKey] ? `${item[entityLabelKey]}（${item[entityKey]}）` : String(item[entityKey] ?? ''),
+      value: item[entityKey]
     }))
-    jobOptions.value = (jobRes.data || []).map(item => ({
-      label: item.jobId,
-      value: item.jobId
+    jobOptions.value = (referenceRes.data || []).map(item => ({
+      label: item[referenceLabelKey] || String(item[referenceKey] ?? ''),
+      value: item[referenceKey]
     }))
   } catch (err) {
     // 选项拉不到不阻塞上传：仍然可以手输 id
-    console.warn('加载候选人 / 岗位选项失败', err)
+    console.warn('加载业务选项失败', err)
   }
 }
 
-// 点上传前先校验必填项：省掉一次"传完才 400"的往返，也避免 uploads 目录留下临时文件
+// 点上传前先校验必填项：省掉一次"传完才 400"的往返，也避免 uploads 目录留下临时文件。
+// 必填规则由场景下发（recruitment: 简历要 candidateId、JD 要 jobId；
+// contract: 合同要 contractId），前端不写死任何一份规则表。
 function pickFile() {
-  if (docType.value === 'resume' && !candidateId.value.trim()) {
-    MessagePlugin.warning('简历必须指定候选人标识')
-    return
-  }
-  if (docType.value === 'jd' && !jobId.value.trim()) {
-    MessagePlugin.warning('岗位 JD 必须指定岗位标识')
+  const field = requiredField.value
+  if (field && !String(bizValues[field] || '').trim()) {
+    MessagePlugin.warning(`${branding.scenario.bizFieldLabels[field] || field} 必填`)
     return
   }
   fileInputRef.value?.click()
@@ -246,8 +297,12 @@ async function onFileChange(e: Event) {
     const form = new FormData()
     for (const file of files) form.append('files', file) // 后端 batchUpload.array('files')
     form.append('docType', docType.value)
-    if (candidateId.value.trim()) form.append('candidateId', candidateId.value.trim())
-    if (jobId.value.trim()) form.append('jobId', jobId.value.trim())
+    // 业务 id 按场景字段名下发：招聘是 candidateId/jobId，合同是 contractId/clauseId。
+    // 只提交场景声明过的字段，不多传也不漏传。
+    for (const field of branding.scenario.bizFields) {
+      const value = String(bizValues[field] || '').trim()
+      if (value) form.append(field, value)
+    }
 
     const data = await request<{
       ok: boolean
