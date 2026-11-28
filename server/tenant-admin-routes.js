@@ -87,6 +87,20 @@ router.patch('/:id/invite', (req, res) => {
   }
 })
 
+/** 设置租户限额（套餐）。目前支持 { dailyTokens: number }，传 0/null 表示不限制。 */
+router.patch('/:id/limits', (req, res) => {
+  try {
+    const record = tenant.setTenantLimits(req.params.id, { dailyTokens: req.body?.dailyTokens })
+    recordAudit({
+      userId: req.user?.userId, actor: req.user?.username, action: 'admin.tenant_limits_update',
+      target: req.params.id, ip: req.ip, detail: { dailyTokens: record.limits?.dailyTokens ?? null }
+    })
+    res.json({ ok: true, tenant: record })
+  } catch (err) {
+    res.status(400).json({ error: err.message })
+  }
+})
+
 router.patch('/:id/status', (req, res) => {
   try {
     const record = tenant.setTenantStatus(req.params.id, req.body?.status)

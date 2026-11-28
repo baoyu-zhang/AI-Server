@@ -10,6 +10,31 @@
 
 ### 新增
 
+- **租户级每日 Token 配额（套餐层）**：
+  - 限额存租户注册表（`tenant.setTenantLimits`，`limits.dailyTokens`），
+    检查直接 SUM 租户库 `model_usage` 当日总量——分库后天然按租户聚合，无需另建台账。
+  - `/agui` 与 `/v1/chat/completions` 在用户配额之后追加租户总额闸门，
+    超限 429（`scope:'tenant'` / OpenAI 错误码 `tenant_daily_token_quota_exceeded`）；
+    默认租户无限额时零开销放行，保证零回归。
+  - 管理接口 `PATCH /api/admin/tenants/:id/limits`（仅默认库 admin）。
+  - 端到端测试 `test-tenant-quota.py` 15/15：设限→放行→种子超限→429→
+    租户间隔离→默认租户零回归→解除恢复。
+
+- **平台租户管理页 `/console/tenants`**（`TenantPanel.vue`）：
+  - 租户列表、开通（支持邀请码）、停用/启用、邀请码轮换/清除、每日 token 限额设置。
+  - 一次性邀请码明文用独立弹窗展示并提示立即复制（注册表只存 scrypt 哈希）。
+  - 仅默认租户 admin 可见：路由 `meta.requiresPlatform` + 守卫按 `currentTenantId()`
+    拦截，真权限在服务端 `requireDefaultTenant`。
+
+### 修复
+
+- **备份漏掉租户数据**：`backup.js` 的 INCLUDE_DIRS 默认不含 `tenants/` 目录，
+  `tenants.json` 注册表也不在归档里——此前多租户库丢失无法恢复，且恢复后所有租户
+  「看起来没注册」会静默串号。现默认打包 `tenants/` + `tenants.json`（可被
+  BACKUP_INCLUDE_DIRS 覆盖），实测归档含 `tenants/acme/app.db`。
+
+### 新增（历史）
+
 - **路由拆分：`/chat` 聊天主场景、`/console/*` 租户管理后台**：
   - 引入 `vue-router@4`（history 模式）。后端 `server/index.js` 已有 SPA fallback，
     `/console/members` 这类深链刷新不会 404，后端零改动。

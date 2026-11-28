@@ -21,6 +21,7 @@
  * 通过检查再同时记满），对配额场景这是可接受的误差，不值得为此上事务锁。
  */
 const db = require('./db')
+const tenant = require('./tenant')
 
 /** 全局默认每日上限（token 数），0 = 不限制 */
 const GLOBAL_DAILY_LIMIT = Math.max(0, Number(process.env.DAILY_TOKEN_LIMIT ?? 500000))
@@ -68,6 +69,36 @@ function checkQuota(userId) {
 }
 
 /**
+ * ===== 租户级配额（套餐层）=====
+ * 用户级配额管「单个账号」，租户级配额管「一整家客户」：50 个用户共享一个
+ * 每日总额，超了整个租户都停——这是按租户卖套餐的计费基础。
+ * 用量直接 SUM 租户库的 model_usage（分库后天然按租户聚合，不用另建台账）；
+ * 限额存在租户注册表（见 tenant.setTenantLimits），默认租户不查注册表、恒不限，
+ * 保证零回归。
+ */
+
+/** 当前租户今日已用 token（不分用户，整租户口径） */
+function getTenantTodayUsage() {
+  const row = db.prepare(`
+    SELECT COALESCE(SUM(total_tokens), 0) AS used
+    FROM model_usage WHERE created_at >= ?
+  `).get(startOfToday())
+  return row.used
+}
+
+/**
+ * 租户级配额检查。调用方必须已在租户上下文里（/agui、/v1 的 handler 满足）。
+ * @returns {{ allowed: boolean, used: number, limit: number, remaining: number }}
+ */
+function checkTenantQuota() {
+  const tenantId = tenant.getTenantId()
+  const limit = tenant.getTenantDailyTokenLimit(tenantId)
+  if (limit === 0) return { allowed: true, used: 0, limit: 0, remaining: Infinity }
+  const used = getTenantTodayUsage()
+  return { allowed: used < limit, used, limit, remaining: Math.max(0, limit - used) }
+}
+
+/**
  * 设置某用户的每日限额（admin 接口用）。
  * @param {string} userId
  * @param {number|null} quotaDaily 数字 = 覆盖全局；null = 恢复跟全局走
@@ -97,4 +128,4 @@ function quotaSummary(userId) {
   }
 }
 
-module.exports = { checkQuota, quotaSummary, setUserQuota, getEffectiveLimit, getTodayUsage, GLOBAL_DAILY_LIMIT }
+module.exports = { checkQuota, checkTenantQuota, quotaSummary, setUserQuota, getEffectiveLimit, getTodayUsage, getTenantTodayUsage, GLOBAL_DAILY_LIMIT }

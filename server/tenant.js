@@ -185,6 +185,40 @@ function setTenantStatus(id, status) {
 }
 
 /**
+ * 设置租户限额。limits.dailyTokens = 租户级每日 Token 总配额（套餐上限），
+ * null/undefined 清除该项限制（恢复不限）。限额存在注册表而非租户库：
+ * 检查发生在进租户库之前，且平台 admin 要在默认库就能改。
+ */
+function setTenantLimits(id, limits = {}) {
+  assertTenantId(id)
+  const data = readRegistry()
+  const record = data.tenants.find(t => t.id === id)
+  if (!record) throw new Error(`租户不存在：${id}`)
+  record.limits = record.limits || {}
+  if ('dailyTokens' in limits) {
+    if (limits.dailyTokens === null || limits.dailyTokens === undefined || limits.dailyTokens === '') {
+      delete record.limits.dailyTokens
+    } else {
+      const n = Number(limits.dailyTokens)
+      if (!Number.isFinite(n) || n < 0) throw new Error('dailyTokens 必须是非负数字（0 = 不限制）')
+      if (n === 0) delete record.limits.dailyTokens
+      else record.limits.dailyTokens = Math.floor(n)
+    }
+  }
+  if (!Object.keys(record.limits).length) delete record.limits
+  writeRegistry(data)
+  return publicTenant(record)
+}
+
+/** 读租户级每日 Token 限额。无记录/未设置 → 0（不限制）。 */
+function getTenantDailyTokenLimit(id) {
+  if (!id || id === DEFAULT_TENANT) return 0
+  const raw = readRegistry().tenants.find(t => t.id === id)
+  const v = raw?.limits?.dailyTokens
+  return v == null ? 0 : Math.max(0, Math.floor(Number(v)))
+}
+
+/**
  * 在一个指定租户的上下文里跑一段异步逻辑。
  * 阶段 1 主要给测试脚本和运维脚本用——业务请求暂时还不会带 tenantId，
  * 所以这是目前唯一能验证「两个租户数据互不可见」的入口。
@@ -216,6 +250,8 @@ module.exports = {
   createTenant,
   setTenantStatus,
   setTenantInvite,
+  setTenantLimits,
+  getTenantDailyTokenLimit,
   verifyTenantInvite,
   runWithTenant
 }

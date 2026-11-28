@@ -24,7 +24,7 @@
 | `embedding-pool.js` | 245 | embedding worker 线程池：生命周期、任务分发、崩溃恢复、**空闲自毁** |
 | `embedding-worker.js` | 175 | worker 线程本体：跑本地 embedding 推理，不占主线程 |
 | `rate-limit.js` | 63 | 内存滑动窗口限流（按 IP） |
-| `quota.js` | 100 | 按用户每日 Token 配额（DB 计数，不是内存） |
+| `quota.js` | 130 | 每日 Token 配额：用户级（DB 计数）+ 租户级套餐层（SUM 租户库当日用量，限额存租户注册表） |
 | `prompt-guard.js` | 99 | 提示注入防护：拦截试图改写 system 指令的输入 |
 | `runtime.js` | 128 | `/api/health` 探针、`markReady()`、优雅退出（`attachGraceful`） |
 | `ops-alert.js` | 207 | 运行时告警（配额超限、模型持续失败等推给管理员） |
@@ -63,7 +63,7 @@
 | `db.js` | 395 | node:sqlite + WAL + 外键 + `PRAGMA user_version` v6 版本化迁移；**多租户路由代理**：按 ALS 里的 tenantId 把 `prepare/exec` 转发到对应租户库，默认租户走原 `app.db` |
 | `tenant.js` | 新 | 租户注册表（`data/tenants.json` 原子写）+ 上下文读写 + `runWithTenant()`；邀请码 scrypt 哈希存储/校验/轮换，对外只暴露 `hasInvite` |
 | `tenant-resolve.js` | 新 | 阶段 2 HTTP 租户解析：`X-Tenant-Id` 头 / Host 子域名 → ALS 上下文；无标识走默认库；排除 IPv4/IPv6 字面量（否则 127.0.0.1 会误判成租户 127）；`TENANT_BASE_DOMAIN` 生产域名白名单 + `describeTenantMode()` |
-| `tenant-admin-routes.js` | 新 | 租户管理接口（注册/列表/停用/邀请码轮换），仅默认库 session admin 可调用 |
+| `tenant-admin-routes.js` | 新 | 租户管理接口（注册/列表/停用/邀请码轮换/限额），仅默认库 session admin 可调用 |
 | `threads-store.js` | 224 | 会话线程与运行快照（threads / thread_runs） |
 | `image-store.js` | 154 | 聊天图片落库 + HMAC 签名 URL（chat_images 表） |
 | `usage-store.js` | 59 | 模型用量记账（model_usage 表） |
@@ -308,6 +308,17 @@ admin 列本租户用户/提权/降权/停用、防自锁（不能改自己、�
 轮换后旧码失效、清除后恢复开放、连续错码 429、默认租户零回归。
 生产域名白名单另用 `TENANT_HOST_MODE=1 TENANT_BASE_DOMAIN=example.com` 实例验证：
 `acme.example.com` 进 acme 库、`acme.evil.com` 落默认库。
+
+### `test-tenant-quota.py`（租户级每日 Token 配额端到端测试，15 条）
+
+需先起服务（配额闸门在模型调用之前，无需真实模型 Key），且要传 `APP_DATA_DIR`
+（种子用量用 python3 内置 sqlite3 直写租户库 `model_usage`）：
+`BASE_URL=http://127.0.0.1:3199 ADMIN_USERNAME=admin ADMIN_PASSWORD=<强口令> APP_DATA_DIR=<临时目录> python3 server/test-tenant-quota.py`。
+验证设限后未超限放行、种子超限 `/agui` 429（`scope:'tenant'`）、`/v1` OpenAI 风格
+错误码 `tenant_daily_token_quota_exceeded`、租户 B 不受租户 A 限额影响、
+默认租户无限额零回归、解除限额恢复放行、租户内 admin 设平台限额 403。
+种子直写库而不是走真实对话：配额测试只需要「用量 > 限额」这个状态，
+造状态走最短路径，不为测闸门先烧真 token。
 
 ### `test-batch-upload.py`（批量上传集成测试，11 条）
 

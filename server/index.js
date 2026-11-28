@@ -25,7 +25,7 @@ const { recordAudit, listAudit } = require('./audit') // 操作审计：谁批�
 const { startAutoBackup } = require('./backup') // SQLite 定时备份（VACUUM INTO）
 const { saveRun, listThreads, getThreadMessages } = require('./threads-store') // 会话落库
 const { saveUsage, listUsage, sumUsage } = require('./usage-store') // 模型用量落库
-const { checkQuota, quotaSummary, setUserQuota } = require('./quota') // 每日 Token 配额（P0：成本闸门）
+const { checkQuota, checkTenantQuota, quotaSummary, setUserQuota } = require('./quota') // 每日 Token 配额（P0：成本闸门；租户级为套餐层）
 const { createRateLimit } = require('./rate-limit') // 通用频控（P0：防合法凭证的高频滥用）
 const { forgetMemory, listMemories, getMemory, deleteMemory } = require('./memory-store') // 跨会话长期记忆（写入链路已移到 memory-write.js）
 const { initMemoryVectorStore } = require('./memory-vector') // 记忆向量索引（读写与对账都封装在模块内）
@@ -1156,6 +1156,21 @@ app.post('/agui', aguiRateLimit, async (req, res) => {
     })
   }
 
+  // ===== 租户级配额（套餐层）：整个租户共享一个每日总额 =====
+  // 用户配额通过后再查租户总额；默认租户无限额时该检查是零开销直接放行。
+  const tQuota = checkTenantQuota()
+  if (!tQuota.allowed) {
+    console.warn('[quota] /agui 租户拒绝：tenant=%s used=%d limit=%d', req.tenantId, tQuota.used, tQuota.limit)
+    recordAudit({
+      userId: req.user.userId, actor: req.user.username, action: 'tenant.quota.exceeded',
+      target: '/agui', detail: { tenantId: req.tenantId, used: tQuota.used, limit: tQuota.limit }
+    })
+    return res.status(429).json({
+      error: `本租户今日 Token 配额已用尽（已用 ${tQuota.used} / 上限 ${tQuota.limit}），明日 0 点自动恢复；如需提升限额请联系服务商`,
+      quota: { usedToday: tQuota.used, dailyLimit: tQuota.limit, scope: 'tenant' }
+    })
+  }
+
   const threadId = input.threadId || randomUUID()
   const runId = input.runId || randomUUID()
   // 前端可以把 sessionId 放在 forwardedProps 里，用于会话附件检索
@@ -2175,6 +2190,23 @@ app.post('/v1/chat/completions', requireAuth, compatRateLimit, async (req, res) 
         message: `今日 Token 配额已用尽（已用 ${quota.used} / 上限 ${quota.limit}）`,
         type: 'quota_exceeded',
         code: 'daily_token_quota_exceeded'
+      }
+    })
+  }
+
+  // ===== 租户级配额（套餐层）：对外端点同样受租户总额约束 =====
+  const tQuota = checkTenantQuota()
+  if (!tQuota.allowed) {
+    console.warn('[quota] /v1 租户拒绝：tenant=%s used=%d limit=%d', req.tenantId, tQuota.used, tQuota.limit)
+    recordAudit({
+      userId: req.user.userId, actor: req.user.username, action: 'tenant.quota.exceeded',
+      target: '/v1/chat/completions', detail: { tenantId: req.tenantId, used: tQuota.used, limit: tQuota.limit }
+    })
+    return res.status(429).json({
+      error: {
+        message: `本租户今日 Token 配额已用尽（已用 ${tQuota.used} / 上限 ${tQuota.limit}）`,
+        type: 'quota_exceeded',
+        code: 'tenant_daily_token_quota_exceeded'
       }
     })
   }

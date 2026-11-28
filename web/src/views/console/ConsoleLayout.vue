@@ -11,6 +11,8 @@
         <t-menu-item value="webhooks"><template #icon><NotificationIcon /></template>Webhook 通知</t-menu-item>
         <t-menu-item value="account"><template #icon><UserIcon /></template>我的账号</t-menu-item>
         <t-menu-item v-if="isAdmin" value="members"><template #icon><UsergroupIcon /></template>成员管理</t-menu-item>
+        <!-- 平台租户管理：只有默认租户 admin 可见（租户 admin 进来也会被路由守卫弹回） -->
+        <t-menu-item v-if="isPlatformAdmin" value="tenants"><template #icon><BuildingIcon /></template>平台租户</t-menu-item>
       </t-menu>
       <div class="console__nav-foot">
         <t-button variant="text" block @click="backToChat">← 返回聊天</t-button>
@@ -32,7 +34,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ChartIcon, KeyIcon, NotificationIcon, UserIcon, UsergroupIcon } from 'tdesign-icons-vue-next'
+import { BuildingIcon, ChartIcon, KeyIcon, NotificationIcon, UserIcon, UsergroupIcon } from 'tdesign-icons-vue-next'
 import { currentUser, logout as apiLogout } from '../../api/auth'
 import { currentTenantId } from '../../api/tenant'
 import { branding } from '../../config/branding'
@@ -40,8 +42,10 @@ import { branding } from '../../config/branding'
 const route = useRoute()
 const router = useRouter()
 const isAdmin = computed(() => currentUser.value?.role === 'admin')
+/** 平台 admin = 默认租户（无子域名）里的 admin。租户自己的 admin 管不到平台租户表。 */
+const isPlatformAdmin = computed(() => isAdmin.value && !currentTenantId())
 const labels: Record<string, string> = {
-  usage: '模型用量', keys: 'API 密钥', webhooks: 'Webhook 通知', account: '我的账号', members: '成员管理'
+  usage: '模型用量', keys: 'API 密钥', webhooks: 'Webhook 通知', account: '我的账号', members: '成员管理', tenants: '平台租户'
 }
 const currentKey = computed(() => String(route.name || 'usage'))
 const currentLabel = computed(() => labels[currentKey.value] || '控制台')

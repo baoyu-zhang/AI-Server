@@ -6,7 +6,9 @@ import KeyPanel from '../components/KeyPanel.vue'
 import WebhookPanel from '../components/WebhookPanel.vue'
 import AccountPanel from '../components/AccountPanel.vue'
 import AdminPanel from '../components/AdminPanel.vue'
+import TenantPanel from '../components/TenantPanel.vue'
 import { currentUser } from '../api/auth'
+import { currentTenantId } from '../api/tenant'
 
 /**
  * history 模式：后端 server/index.js 已有 SPA fallback（非 /api 的 GET 全回 index.html），
@@ -31,7 +33,9 @@ const router = createRouter({
         { path: 'keys', name: 'keys', component: KeyPanel },
         { path: 'webhooks', name: 'webhooks', component: WebhookPanel },
         { path: 'account', name: 'account', component: AccountPanel },
-        { path: 'members', name: 'members', component: AdminPanel, meta: { requiresAdmin: true } }
+        { path: 'members', name: 'members', component: AdminPanel, meta: { requiresAdmin: true } },
+        // 平台租户管理：管全部租户的开通/停用/限额，只有默认租户 admin 有权限
+        { path: 'tenants', name: 'tenants', component: TenantPanel, meta: { requiresAdmin: true, requiresPlatform: true } }
       ]
     },
     { path: '/:pathMatch(.*)*', redirect: '/chat' }
@@ -40,8 +44,10 @@ const router = createRouter({
 
 router.beforeEach(to => {
   const isAdmin = currentUser.value?.role === 'admin'
-  // 前端隐藏只是体验：真防线是服务端 requireAdmin，普通用户 curl /api/admin/* 依然是 403
+  // 前端隐藏只是体验：真防线是服务端 requireAdmin + requireDefaultTenant，
+  // 普通用户 / 租户 admin curl /api/admin/* 依然是 403
   if (to.meta.requiresAdmin && !isAdmin) return { name: 'console' }
+  if (to.meta.requiresPlatform && currentTenantId()) return { name: 'console' }
   return true
 })
 

@@ -245,6 +245,26 @@ IMAGE_SIGN_SECRET=<openssl rand -hex 32 生成>
 > 还需要在开通流程里人工核验他们对 `yourdomain.com` 的控制权（DNS TXT / 邮箱），
 > 这一步属于业务流程，代码里只负责拦住无码注册。
 
+### 4.2 租户套餐限额（每日 Token 总额）
+
+按租户卖套餐时给整家客户封顶：租户全体用户共享一个每日 token 上限，
+超限后该租户所有对话请求返回 429，次日 0 点恢复。
+
+- 操作方式：默认租户 admin 登录前端 → 控制台 →「平台租户」→ 限额，
+  或调 `PATCH /api/admin/tenants/acme/limits`，body `{"dailyTokens":500000}`；
+  传 `0` 表示不限制。租户自己的 admin 改不了这个值（`requireDefaultTenant` 拦截）。
+- 检查顺序：先用户配额（`users.quota_daily` / `DAILY_TOKEN_LIMIT`），
+  再租户总额——两个闸门独立生效，先撞到哪个就报哪个。
+- 用量口径与用户配额一致：租户库 `model_usage` 的当日 `SUM(total_tokens)`，
+  服务端返回值，不是客户端估算。
+
+### 4.3 备份必须包含租户数据
+
+备份归档（`backups/app-*.tar.gz`）默认打包 `images/uploads/vector-index/tenants`
+四个目录和 `tenants.json` 注册表。**如果用 `BACKUP_INCLUDE_DIRS` 覆盖过默认值，
+记得把 `tenants` 加回去**——只有主库快照、没有租户库和注册表的备份，
+恢复后所有租户会「看起来没注册」，请求静默落到默认库造成串号。
+
 ---
 
 ## 五、拿在线地址

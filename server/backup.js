@@ -55,7 +55,7 @@ const DISABLED = process.env.BACKUP_DISABLED === '1'
  *   transformers-cache/ → embedding 模型缓存，几百 MB，离线镜像里已自带
  * 可用 BACKUP_INCLUDE_DIRS 覆盖（逗号分隔），例如只备数据库+图片时设成 images。
  */
-const INCLUDE_DIRS = (process.env.BACKUP_INCLUDE_DIRS || 'images,uploads,vector-index')
+const INCLUDE_DIRS = (process.env.BACKUP_INCLUDE_DIRS || 'images,uploads,vector-index,tenants')
   .split(',').map(s => s.trim()).filter(Boolean)
 
 const pad = n => String(n).padStart(2, '0')
@@ -112,6 +112,10 @@ function packFullSnapshot(dbName) {
     const src = path.join(PATHS.DATA_DIR, dir)
     if (fs.existsSync(src)) args.push('-C', PATHS.DATA_DIR, dir)
   }
+  // 租户注册表在 DATA_DIR 根目录（不在任何子目录里），必须单独带上：
+  // 没有它，恢复后所有租户「看起来没注册」，请求全部落到默认库——静默串号。
+  const registry = path.join(PATHS.DATA_DIR, 'tenants.json')
+  if (fs.existsSync(registry)) args.push('-C', PATHS.DATA_DIR, 'tenants.json')
   execFileSync('tar', args, { stdio: 'pipe' })
   return archiveFull
 }
