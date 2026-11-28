@@ -38,6 +38,16 @@ server/mcp-demo-server.js
 server/test-agui-protocol.mjs
 server/*.md
 server/.env.example
+# 测试脚本一律不进交付镜像。理由同上：镜像里应该只有跑起来必须的代码。
+# 之前只排除了 test-agui-protocol.mjs 一个，其余 test-*.cjs / test-*.mjs / e2e-*.mjs
+# 全都跟着 COPY server/ 进了镜像——客户在容器里翻到 test-weather.cjs、
+# test-tenant-features.py 这类文件，会怀疑「这是不是只是个套壳 demo」。
+# 客户侧的验收走的是 docker compose exec app 跑 verify 脚本，不需要这些单测。
+server/test-*.cjs
+server/test-*.mjs
+server/test-*.py
+server/e2e-*.mjs
+server/e2e-*.cjs
 # 下面三个是早期「只打后端 / 本机 pm2」时代的遗留，容器里用不到：
 # 根目录的 Dockerfile.offline 与 deploy/docker-compose.yml 才是交付用的那一份。
 server/Dockerfile

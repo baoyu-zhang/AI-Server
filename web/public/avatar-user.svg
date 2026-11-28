@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" role="img" aria-label="用户">
+  <!--
+    用户头像：浅底 + 简化人形。
+    原本这里写的是 TDesign 官方 CDN 的 https://tdesign.gtimg.com/site/avatar.jpg，
+    客户内网完全不出网时这张图会直接裂开——聊天记录里每条消息旁边都是破图，
+    是那种「功能全对但一眼就看出没在客户环境跑过」的细节。
+    改成随包本地的内联 SVG：不依赖字体、不依赖外部资源、任何网络环境显示一致。
+  -->
+  <circle cx="24" cy="24" r="24" fill="#E8F0FE"/>
+  <circle cx="24" cy="19" r="7.5" fill="#0052D9"/>
+  <path d="M8 40c0-8.8 7.2-14 16-14s16 5.2 16 14a24 24 0 0 1-32 0Z" fill="#0052D9"/>
+</svg>

@@ -94,13 +94,16 @@ export interface ChatMessage {
 }
 
 // 用户与 AI 的默认身份配置（头像、名称）
+// 头像用随包本地的 SVG（web/public/avatar-*.svg），不用 TDesign 官方 CDN 图床。
+// 原因：私有化交付部署在客户内网，浏览器访问不到 gtimg.com，
+// 原来的 CDN 地址会让聊天记录里每条消息旁边都是裂图。
 export const USER_META = {
   name: '我',
-  avatar: 'https://tdesign.gtimg.com/site/avatar.jpg'
+  avatar: '/avatar-user.svg'
 }
 export const ASSISTANT_META = {
   name: 'AI 助手',
-  avatar: 'https://tdesign.gtimg.com/site/avatar.jpg'
+  avatar: '/avatar-ai.svg'
 }
 
 export const useChatStore = defineStore('chat', {

@@ -186,7 +186,12 @@ app.get('/api/health', (req, res) => {
     // 模型接入点：内网私有化部署时连的是客户自己的大模型网关（DEEPSEEK_BASE_URL），
     // 现场排障第一件事就是看这个字段——endpoint=custom 说明已切到内网网关，
     // official 说明还在连官方地址（客户机如果不出网，这里就会暴露问题）。
-    modelEndpoint: require('./model-provider').describeProvider()
+    modelEndpoint: require('./model-provider').describeProvider(),
+    // 当前环境实际会交给模型的工具清单。
+    // 直接复用 createTools，而不是另写一份名字数组——两者逻辑一旦漂移，
+    // 就会出现「health 说天气开着、实际根本没挂」这种误导性诊断结果。
+    // 内网场景最常见的用途：确认 WEATHER_ENABLED=0 生效了（列表里没有 getWeather）。
+    tools: Object.keys(createTools('health-probe', 'health-probe', {}))
   })
 })
 // ===== 会话图片读取（签名 URL，不走 Authorization 头）=====
@@ -350,7 +355,7 @@ function createTools(sessionId, userId, hooks = {}) {
   // 这里直接 import 的函数通过闭包捕获 userId 不现实，但因为函数签名本身就是 (uid, protectIds)，
   // 工具内部调用时显式传 userId 即可。
 
-  return {
+  const tools = {
     // ---- ① 服务端工具：模型调完立刻拿到结果 ----
     getCurrentTime: tool({
       // description 是模型判断"要不要调用"的唯一依据，不是给人看的注释。
@@ -728,6 +733,19 @@ function createTools(sessionId, userId, hooks = {}) {
       }
     })
   }
+
+  // ===== 内网 / 离线环境的工具裁剪 =====
+  // 天气查询依赖公网 open-meteo（api.open-meteo.com）。客户内网完全不出网时它必然失败，
+  // 而失败的代价不只是「查不到天气」：weather.js 的重试策略是两次 3.5 秒超时，
+  // 于是模型每轮都要多等 7 秒才拿到失败结论，用户体感就是「内网版 AI 响应特别慢」，
+  // 日志里还会堆一屏无意义的超时。
+  // WEATHER_ENABLED=0 → 这个工具根本不交给模型，模型看不到就不会尝试，也就不会拖慢。
+  // 不设该变量时行为与改造前逐字节一致（工具照常挂上），所以公网形态零影响。
+  if (process.env.WEATHER_ENABLED === '0') {
+    delete tools.getWeather
+  }
+
+  return tools
 }
 
 // ========== 前端工具：定义由浏览器下发，执行也在浏览器 ==========
