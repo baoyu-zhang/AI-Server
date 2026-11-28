@@ -2495,7 +2495,14 @@ app.get('/api/usage', (req, res) => {
       ok: true,
       detail: listUsage(req.user.userId, req.query.limit),
       summary: sumUsage(req.user.userId),
-      quota: quotaSummary(req.user.userId) // 今日已用/上限/剩余：前端画进度条用
+      quota: quotaSummary(req.user.userId), // 今日已用/上限/剩余：前端画进度条用
+      // 租户级配额（套餐层）：整租户共享的每日总额与当前用量。
+      // limit=0 表示不限额（remaining 序列化成 null，JSON 里 Infinity 会变 null，
+      // 这里显式归一让前端拿到确定语义：null = 不限）。
+      tenantQuota: (() => {
+        const t = checkTenantQuota()
+        return { used: t.used, limit: t.limit, remaining: t.limit > 0 ? t.remaining : null }
+      })()
     })
   } catch (err) {
     console.error('读取用量失败', err)

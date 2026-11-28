@@ -45,6 +45,15 @@ const pending = new Map() // id -> { resolve, reject, timer }
 let lastError = null
 
 /**
+ * 最近一次 worker 退出的原因：'idle'（空闲自回收）| 'crash'（意外退出）| 'intentional'（主动关闭）。
+ *
+ * 为什么需要：health 接口只看 workerAlive 会误判——worker 是懒启动 + 空闲回收的，
+ * 平时 workerAlive:false 是正常态（下次调用秒重建），只有 crash 才需要人管。
+ * 没有这个字段时，运维看到 false 要去翻日志才能确认是不是故障，属于自找的排障成本。
+ */
+let lastExitReason = null
+
+/**
  * 自适应空闲超时：这个 worker 干过多少活，决定它空闲多久后该退出。
  *
  * ===== 为什么需要自适应 =====
@@ -99,6 +108,7 @@ function ensureWorker() {
     })
     worker = w
     taskCount = 0
+    lastExitReason = null // 新 worker 已拉起，清除上一次的退出原因
 
     // ===== unref：让 worker 不再"持有"事件循环 =====
     // Node 的 Worker 默认会保持事件循环存活——只要 worker 还在跑，主进程就不退出。
@@ -142,14 +152,17 @@ function ensureWorker() {
       // 用变量判断会把主动关闭误报成"意外退出"，让运维误判为故障。
       if (w.__intentional) {
         if (worker === w) worker = null
+        lastExitReason = 'intentional'
         return
       }
       // code=0 且 code !== null 表示 worker 自己退出了（空闲回收）。
       // 这不是故障，不该打告警日志、更不该累加失败计数。
       if (code === 0) {
         if (worker === w) worker = null
+        lastExitReason = 'idle'
         return
       }
+      lastExitReason = 'crash'
       lastError = `worker 退出，code=${code}`
       log('[embedding-pool] worker 意外退出，code=' + code)
       if (worker === w) worker = null
@@ -274,6 +287,9 @@ function getStatus() {
   return {
     enabled: !permanentlyDisabled,
     workerAlive: !!worker,
+    // workerAlive=false 时的补充说明：idle=空闲自回收（正常，下次调用重建）；
+    // crash=意外退出（要看 lastError）；intentional=进程关闭中；null=从未启动过
+    lastExitReason,
     pending: pending.size,
     consecutiveFailures,
     permanentlyDisabled,

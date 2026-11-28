@@ -28,6 +28,24 @@
       </div>
     </div>
 
+    <!-- 租户共享额度：整租户（全公司）共享的每日总额。只有平台配了限额才显示，
+         不限额的客户看这张卡是噪音。超限后整个租户都会 429，必须让人提前看到 -->
+    <div v-if="tenantQuota && tenantQuota.limit > 0" class="quota-card quota-card--tenant" :class="{ 'is-warn': tenantPercent >= 80, 'is-over': tenantExceeded }">
+      <div class="quota-card__head">
+        <span class="quota-card__label">租户共享额度（全公司）</span>
+        <span class="quota-card__num">{{ fmt(tenantQuota.used) }} / {{ fmt(tenantQuota.limit) }}</span>
+      </div>
+      <t-progress
+        :percentage="Math.min(100, tenantPercent)"
+        :label="false"
+        :stroke-width="8"
+        :color="tenantExceeded ? 'var(--td-error-color)' : tenantPercent >= 80 ? 'var(--td-warning-color)' : 'var(--td-brand-color)'"
+      />
+      <div class="quota-card__foot">
+        {{ tenantExceeded ? '租户总额度已用完，全公司今日都暂停服务，明日 0 点恢复' : `全公司剩余 ${fmt(tenantQuota.remaining ?? 0)} token` }}
+      </div>
+    </div>
+
     <div class="usage-summary">
       <div class="usage-summary__item">
         <div class="usage-summary__num">{{ summary.runs }}</div>
@@ -96,6 +114,17 @@ const quotaPercent = computed(() => {
   if (!q || !q.dailyLimit || q.dailyLimit <= 0) return 0 // dailyLimit=0 表示不限额
   return Math.round((q.usedToday / q.dailyLimit) * 100)
 })
+// 租户共享额度：limit=0 / remaining=null 都表示不限，此时前端整卡不渲染
+const tenantQuota = ref<{ used: number; limit: number; remaining: number | null } | null>(null)
+const tenantPercent = computed(() => {
+  const t = tenantQuota.value
+  if (!t || !t.limit) return 0
+  return Math.round((t.used / t.limit) * 100)
+})
+const tenantExceeded = computed(() => {
+  const t = tenantQuota.value
+  return Boolean(t && t.limit > 0 && t.used >= t.limit)
+})
 const loading = ref(false)
 
 const fmt = (n?: number) => (n || 0).toLocaleString('zh-CN')
@@ -115,6 +144,7 @@ async function load() {
     summary.value = data.summary?.totals || { runs: 0, inputTokens: 0, outputTokens: 0 }
     byModel.value = data.summary?.byModel || []
     quota.value = data.quota || null
+    tenantQuota.value = data.tenantQuota || null
   } catch (err) {
     MessagePlugin.error((err as Error).message)
   } finally {
@@ -191,6 +221,11 @@ defineExpose({ load })
   margin-top: 4px;
   font-size: var(--td-font-size-body-small);
   color: var(--td-text-color-placeholder);
+}
+
+/* 租户卡与个人卡视觉区分：加一条品牌色左边线，扫一眼就知道哪张是公司层面的 */
+.quota-card--tenant {
+  border-left: 3px solid var(--td-brand-color);
 }
 
 /* 80% 以上提示"快用完了"，用 warning 色，但不要盖掉超限的红色语义 */
