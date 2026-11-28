@@ -112,10 +112,15 @@ function packFullSnapshot(dbName) {
     const src = path.join(PATHS.DATA_DIR, dir)
     if (fs.existsSync(src)) args.push('-C', PATHS.DATA_DIR, dir)
   }
-  // 租户注册表在 DATA_DIR 根目录（不在任何子目录里），必须单独带上：
-  // 没有它，恢复后所有租户「看起来没注册」，请求全部落到默认库——静默串号。
-  const registry = path.join(PATHS.DATA_DIR, 'tenants.json')
-  if (fs.existsSync(registry)) args.push('-C', PATHS.DATA_DIR, 'tenants.json')
+  // 根目录关键文件，必须单独带上（都不在任何子目录里）：
+  //   tenants.json   不带 → 恢复后所有租户「看起来没注册」，请求全部落到默认库——静默串号；
+  //   .tenant-secret 不带 → 恢复后所有租户自带 Key（BYOK）解不开。解密失败会静默回落
+  //                     平台 Key 计费，客户用量悄悄记到平台账上，恢复演练时才炸雷。
+  //   两个文件必须配套：Key 是用 secret 加密的，带一半等于没带。恢复后 validateRegistryKeys()
+  //   会校验这对配套关系（见 restore.js）。
+  for (const f of ['tenants.json', '.tenant-secret']) {
+    if (fs.existsSync(path.join(PATHS.DATA_DIR, f))) args.push('-C', PATHS.DATA_DIR, f)
+  }
   execFileSync('tar', args, { stdio: 'pipe' })
   return archiveFull
 }

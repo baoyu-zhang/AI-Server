@@ -326,6 +326,27 @@ function getTenantProviderKey(id) {
   return decryptSecret(findRawTenant(id)?.providerKey)
 }
 
+/**
+ * 校验注册表里所有加密 Key 能否被当前 .tenant-secret 解开。
+ * 给恢复备份后用：secret 文件和注册表是配套的（Key 用它加密），恢复时只带回
+ * 注册表不带回 secret（或带回的 secret 是别的机器生成的），BYOK 会全部解密失败——
+ * 而代码里解密失败按「没配 Key」处理、静默回落平台 Key 计费，客户用量悄悄记到
+ * 平台账上，是最难发现的那类事故。所以恢复流程必须在收尾时显式校验一次。
+ */
+function validateRegistryKeys() {
+  let total = 0
+  let ok = 0
+  const failed = []
+  for (const t of readRegistry().tenants) {
+    if (typeof t.providerKey === 'string' && t.providerKey.startsWith('enc$v1$')) {
+      total++
+      if (decryptSecret(t.providerKey)) ok++
+      else failed.push(t.id)
+    }
+  }
+  return { total, ok, failed }
+}
+
 /** 删除租户：只移注册表。库文件由调用方（管理路由）先落盘备份再清理。 */
 function deleteTenant(id) {
   assertTenantId(id)
@@ -375,6 +396,7 @@ module.exports = {
   setTenantProviderKey,
   getTenantProviderKey,
   deleteTenant,
+  validateRegistryKeys,
   verifyTenantInvite,
   runWithTenant
 }

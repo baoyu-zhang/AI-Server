@@ -69,6 +69,11 @@ const DB_FILE = PATHS.DB_FILE                 // 正式库（WAL 模式单文件
 const SAFE_NAME = /^app-\d{8}-\d{6}(-\w+)?(-\d+)?\.(db|tar\.gz)$/
 const KEY_TABLES = ['users', 'threads']       // 判定「这确实是我们的业务库」的最小集合：没这两张表就是拿错文件了
 const FULL_DIRS = backup.INCLUDE_DIRS         // 整卷快照里的数据目录，与 backup.js 用同一份配置，避免两边漂移
+// 整卷快照根目录下的关键文件（与 backup.js packFullSnapshot 的打包清单保持同步）：
+//   tenants.json   租户注册表——不还原回去，所有租户「看起来没注册」，请求静默落到默认库；
+//   .tenant-secret BYOK 的解密密钥——不还原回去，所有自带 Key 解不开、静默回落平台计费。
+// 之前只打包不还原是恢复链路的真 bug：备份看着完整，恢复演练也只查 .db，根文件悄悄丢了。
+const FULL_ROOT_FILES = ['tenants.json', '.tenant-secret']
 
 /** 是否为整卷快照（.tar.gz） */
 const isFullArchive = name => typeof name === 'string' && name.endsWith('.tar.gz')
@@ -137,13 +142,14 @@ function getUnpacked(fileName) {
   const dbName = fs.readdirSync(dir).find(n => /^app-.*\.db$/.test(n))
   if (!dbName) throw new Error('整卷快照里找不到数据库快照 .db')
   const dirs = FULL_DIRS.filter(name => fs.existsSync(path.join(dir, name)))
-  const result = { dir, dbFile: path.join(dir, dbName), dirs }
+  const rootFiles = FULL_ROOT_FILES.filter(name => fs.existsSync(path.join(dir, name)))
+  const result = { dir, dbFile: path.join(dir, dbName), dirs, rootFiles }
   unpackCache.set(fileName, result)
   return result
 }
 
 /**
- * 把解包出来的数据目录还原回 APP_DATA_DIR。
+ * 把解包出来的数据目录与根文件还原回 APP_DATA_DIR。
  *
  * 为什么不直接删旧目录再拷：删掉就没有退路了。数据库有 pre-restore 快照可回滚，
  * 文件目录没有。所以先把现有目录**改名**成 <name>.pre-restore-<时间戳> 留底，
@@ -168,7 +174,45 @@ function restoreDirectories(unpacked) {
       log.error('[restore] 数据目录还原失败', { dir: name, error: err?.message })
     }
   }
+  // ===== 根文件（注册表 / 解密密钥）=====
+  // 逐个覆盖前同样先改名留底。这里不报错不失败才算恢复完成——少任何一个，
+  // 租户体系都处于「看起来正常但行为不对」的半恢复状态。
+  for (const name of unpacked.rootFiles || []) {
+    try {
+      const src = path.join(unpacked.dir, name)
+      const dest = path.join(PATHS.DATA_DIR, name)
+      if (fs.existsSync(dest)) fs.renameSync(dest, `${dest}.${suffix}`)
+      fs.copyFileSync(src, dest)
+      restored.push(name)
+      log.warn('[restore] 根文件已还原', { file: name, backupFile: `${dest}.${suffix}` })
+    } catch (err) {
+      failed.push(`${name}: ${err?.message}`)
+      log.error('[restore] 根文件还原失败', { file: name, error: err?.message })
+    }
+  }
   return { restored, failed }
+}
+
+/**
+ * 恢复收尾校验：注册表里所有加密的租户 Key 能否被刚还原的 .tenant-secret 解开。
+ * 两个文件必须来自同一次备份（配套）才通得过；通不过时把失败项原样报给调用方，
+ * 绝不静默吞掉——静默的代价是客户用量悄悄记到平台账上。
+ */
+function validateRestoredKeys() {
+  try {
+    const { validateRegistryKeys } = require('./tenant')
+    const res = validateRegistryKeys()
+    if (res.failed.length) {
+      log.error('[restore] 租户自带 Key 解密校验失败（secret 与注册表不配套？）', { failed: res.failed })
+    } else if (res.total > 0) {
+      log.info('[restore] 租户自带 Key 解密校验通过', { total: res.total })
+    }
+    return res
+  } catch (err) {
+    // 校验本身抛错（注册表损坏等）也要暴露，不能当「没有 Key 所以不用校验」
+    log.error('[restore] 租户 Key 校验执行失败', { error: err?.message })
+    return { total: 0, ok: 0, failed: [], error: err?.message }
+  }
 }
 
 /** 进程退出时清掉所有解包临时目录；exit 回调只能用同步 API，fs.rmSync 正好 */
@@ -241,7 +285,8 @@ function verifyBackup(fileName) {
       ...result,
       archive: true,
       archiveSize: fs.statSync(backupPath(safe)).size,
-      dirs: unpacked.dirs                    // 让运维一眼看出这份备份到底带了哪些目录
+      dirs: unpacked.dirs,                   // 让运维一眼看出这份备份到底带了哪些目录
+      rootFiles: unpacked.rootFiles          // tenants.json / .tenant-secret 在不在，恢复前就该知道
     }
   } catch (err) {
     return { ok: false, error: `整卷快照不可用：${err?.message || String(err)}` }
@@ -352,6 +397,12 @@ function restoreBackup(fileName, options = {}) {
       const r = restoreDirectories(unpacked)
       restoredDirs = r.restored
       dirFailures = r.failed
+      // 收尾校验：注册表里的加密 Key 必须能被刚还原的 secret 解开。
+      // 校验失败不回滚（库和文件本身都是好的），但必须出现在 dirFailures 里逼人工处理。
+      const keyCheck = validateRestoredKeys()
+      if (keyCheck.failed.length) {
+        dirFailures.push(`tenant-keys: 以下租户的自带 Key 解密失败，请确认 .tenant-secret 与注册表来自同一份备份：${keyCheck.failed.join('、')}`)
+      }
     }
     log.warn('[restore] 恢复完成并通过完整性校验', {
       file: safe, target: resolvedTarget, official: isOfficial,
@@ -423,7 +474,9 @@ if (require.main === module) {
     } else {
       const res = verifyBackup(file)
       if (res.ok) {
-        const extra = res.archive ? `，数据目录：${res.dirs.join('/') || '（无）'}` : ''
+        const extra = res.archive
+          ? `，数据目录：${res.dirs.join('/') || '（无）'}，根文件：${res.rootFiles?.join('/') || '（无——若是多租户部署，这份备份不完整！）'}`
+          : ''
         console.log(`校验通过：${file}（integrity_check=${res.integrity}，关键表 ${KEY_TABLES.join('/')} 齐全，${(res.size / 1024).toFixed(0)} KB${extra}）`)
       } else {
         console.error(`校验失败：${file} —— ${res.error}`)
