@@ -45,6 +45,19 @@
           :placeholder="`${branding.scenario.bizFieldLabels[referenceField] || referenceField}（选填）`"
           :popup-props="{ attach: 'body' }"
         />
+        <!--
+          业务属性字段：与「业务 id」不同的一类字段。
+          订单场景的金额、客户等级属于这类——它们不是标识，是实体的属性，
+          但要能存、能查、能参与风控计算。
+          场景没声明属性字段时这一整块不渲染（招聘、合同场景）。
+        -->
+        <t-input
+          v-for="attr in branding.scenario.bizAttributes"
+          :key="`attr-${attr}`"
+          v-model="bizValues[attr]"
+          size="small"
+          :placeholder="`${branding.scenario.bizFieldLabels[attr] || attr}（选填）`"
+        />
       </div>
       <input ref="fileInputRef" type="file" accept=".md,.pdf,.docx" multiple hidden @change="onFileChange" />
       <t-button block variant="outline" :loading="uploading" @click="pickFile">
@@ -297,11 +310,24 @@ async function onFileChange(e: Event) {
     const form = new FormData()
     for (const file of files) form.append('files', file) // 后端 batchUpload.array('files')
     form.append('docType', docType.value)
-    // 业务 id 按场景字段名下发：招聘是 candidateId/jobId，合同是 contractId/clauseId。
-    // 只提交场景声明过的字段，不多传也不漏传。
+    // 业务 id 按场景字段名下发：招聘是 candidateId/jobId，合同是 contractId/clauseId，
+    // 订单是 orderId/policyId。只提交场景声明过的字段，不多传也不漏传。
     for (const field of branding.scenario.bizFields) {
       const value = String(bizValues[field] || '').trim()
       if (value) form.append(field, value)
+    }
+    // 业务属性字段（订单的金额、客户等级）：同样按场景声明下发。
+    // 金额是「分」的整数，用户填的是元，这里换算——前端算不好浮点，统一在后端归一，
+    // 这里只做单位转换并保证是整数。
+    for (const field of branding.scenario.bizAttributes) {
+      const raw = String(bizValues[field] || '').trim()
+      if (!raw) continue
+      if (field === 'amountCents') {
+        const yuan = Number(raw)
+        if (Number.isFinite(yuan)) form.append(field, String(Math.round(yuan * 100)))
+        continue
+      }
+      form.append(field, raw)
     }
 
     const data = await request<{

@@ -13,10 +13,24 @@
  * ===== 解法 =====
  *
  * 把「业务字段叫什么、允许多少种文档类型、某类文档必须带哪个业务 id」
- * 抽成**场景定义**（scenario）。底座只认三个通用概念：
+ * 抽成**场景定义**（scenario）。底座只认几个通用概念：
  *   - bizFields：业务 id 字段的清单（招聘是 jobId/candidateId，合同审查是 contractId）
+ *   - bizAttributes：业务属性字段的清单（订单场景是 amountCents/customerTier）
  *   - docTypes：该场景允许的文档类型枚举
  *   - requiredField：某类文档必须携带的业务 id 字段
+ *
+ * ===== bizFields 与 bizAttributes 的区别（订单场景逼出来的）=====
+ *
+ * 前两个场景（招聘、合同）只有「业务 id」一种字段：候选人 id、合同 id。
+ * 订单场景不一样——一笔订单除了 id，还有**金额、客户等级**这类结构化属性。
+ *
+ * 这两类字段的处理方式不同：
+ *   bizFields      —— 是实体的标识，按它聚合（列"有哪些订单"）、按它做隔离
+ *   bizAttributes  —— 是实体的属性，不参与聚合，但要能检索、能展示、能参与风控计算
+ *
+ * 早先只有 bizFields 时，订单的金额/客户等级会被静默丢掉（不在白名单里）。
+ * 所以第三类字段必须显式声明，不能靠"多传一点看看会不会生效"——
+ * 那正是踩过的坑。
  *
  * 新增一个场景 = 新增一个 scenario 定义文件 + 一个工具插件文件，
  * 底座代码一行都不用动。这就是「一次开发，多次交付」的技术前提。
@@ -51,6 +65,8 @@ const SCENARIOS = {
     id: 'recruitment',
     label: '招聘简历初筛',
     bizFields: ['jobId', 'candidateId'],
+    // 业务属性字段：招聘场景没有额外的结构化属性，留空即可
+    bizAttributes: [],
     docTypes: ['resume', 'jd', 'policy', 'other'],
     // 中文标签：前端下拉框直接用，避免前端再维护一份「枚举 → 显示名」的映射
     docTypeLabels: {
@@ -83,7 +99,11 @@ const SCENARIOS = {
     referenceEndpoint: '/api/jobs',
     // 实体清单里返回的展示字段名（前端按这两个字段取值渲染下拉项）
     entityLabelField: 'name',
-    referenceLabelField: 'jobId'
+    referenceLabelField: 'jobId',
+    // 业务面板：前端据此决定渲染哪个业务页签。
+    // 数据驱动而不是在前端写 if (场景 === 'recruitment')——
+    // 场景变多之后那种写法会越来越长，也容易漏掉新场景。
+    businessPanel: 'candidates'
   },
 
   contract: {
@@ -91,6 +111,8 @@ const SCENARIOS = {
     label: '合同条款审查',
     // 关键差异：业务字段名与招聘完全不同，证明字段是可配置的而非写死的
     bizFields: ['contractId', 'clauseId'],
+    // 合同场景同样只有 id，没有额外的结构化属性
+    bizAttributes: [],
     docTypes: ['contract', 'standard', 'policy', 'other'],
     docTypeLabels: {
       contract: '合同正文',
@@ -116,7 +138,46 @@ const SCENARIOS = {
     entityEndpoint: '/api/contracts',
     referenceEndpoint: '/api/standards',
     entityLabelField: 'name',
-    referenceLabelField: 'clauseId'
+    referenceLabelField: 'clauseId',
+    // 合同场景暂时没有独立业务面板（前端只有「文档」页签）
+    businessPanel: ''
+  },
+
+  // 第三个场景：刻意挑的「不同形态」压力测试样本。
+  // 前两个场景（招聘、合同）都是「上传文档 → 按文档打分」，
+  // 只有两个样本时说「架构可复制」可能只是恰好适配了这两个。
+  // 订单的主体是**结构化数据**（金额、客户等级、履约状态），文档只是订单快照附件——
+  // 如果底座只支持文档进文档出，这个场景会立刻露馅。
+  order: {
+    id: 'order',
+    label: '订单风险审查',
+    bizFields: ['orderId', 'policyId'],
+    // 订单场景的结构化属性：这两类字段不是 id，但必须能存能查能算。
+    // 金额存「分」的整数（杜绝浮点误差），客户等级用于额度系数换算。
+    bizAttributes: ['amountCents', 'customerTier'],
+    docTypes: ['order', 'policy', 'other'],
+    docTypeLabels: {
+      order: '订单材料',
+      policy: '订单制度 / 审核规则',
+      other: '其他文档'
+    },
+    bizFieldLabels: {
+      orderId: '订单标识',
+      policyId: '制度标识'
+    },
+    required: {
+      order: 'orderId'
+    },
+    entityField: 'orderId',
+    referenceField: 'policyId',
+    entityDocType: 'order',
+    referenceDocType: 'policy',
+    entityEndpoint: '/api/orders',
+    referenceEndpoint: '/api/order-policies',
+    entityLabelField: 'name',
+    referenceLabelField: 'policyId',
+    // 订单场景的业务面板：订单清单（替代招聘场景的候选人清单）
+    businessPanel: 'orders'
   }
 }
 
@@ -140,12 +201,26 @@ function getScenario() {
 /**
  * 当前场景允许写入的元数据字段白名单。
  * 固定包含 userId —— 它是数据隔离锚点，不是业务字段，任何场景都不能去掉。
+ *
+ * 包含三类：
+ *   bizFields      —— 业务 id（候选人 id、订单 id）
+ *   bizAttributes  —— 业务属性（订单的金额、客户等级）
+ *   userId         —— 隔离锚点，固定保留
+ *
+ * 为什么要把属性字段也放进白名单：早先只有 bizFields 时，
+ * 订单的金额/客户等级在入库环节被静默丢掉——
+ * 接口返回 200，但字段是 null，看起来像"前端没传"，
+ * 实际是底座的白名单根本没放行。**静默丢字段比报错更难查。**
  * @returns {string[]} 字段名数组
  */
 function getBizFieldWhitelist() {
   const scenario = getScenario()
   // 去重：万一某场景把 userId 也写进 bizFields
-  return Array.from(new Set([...scenario.bizFields, 'userId']))
+  return Array.from(new Set([
+    ...scenario.bizFields,
+    ...(scenario.bizAttributes || []),
+    'userId'
+  ]))
 }
 
 /**
@@ -183,6 +258,16 @@ function parseScenarioBiz(body) {
     if (value) biz[field] = value
   }
 
+  // 业务属性字段：与 id 同源传入，但语义不同（订单的金额、客户等级）。
+  // 它们不进「按 id 聚合」那条路，但要能存进 metadata 供检索与展示。
+  for (const field of scenario.bizAttributes || []) {
+    const raw = body?.[field]
+    if (raw === undefined || raw === null || raw === '') continue
+    // 数字型属性统一转数字并去掉空白；非数字原样保留字符串
+    const num = Number(raw)
+    biz[field] = Number.isFinite(num) ? num : String(raw).trim()
+  }
+
   // 必填校验：某类文档必须带它对应的业务 id
   const requiredField = scenario.required[biz.docType]
   if (requiredField && !biz[requiredField]) {
@@ -203,6 +288,8 @@ function describeScenario() {
     id: s.id,
     label: s.label,
     bizFields: [...s.bizFields],
+    // 业务属性字段：前端表单要按它渲染额外的输入框（订单的金额、客户等级）
+    bizAttributes: [...(s.bizAttributes || [])],
     docTypes: [...s.docTypes],
     // 中文标签一并下发：前端不必再维护一份「枚举 → 显示名」映射，
     // 换场景时前端零改动就能显示正确的下拉项。
@@ -215,6 +302,8 @@ function describeScenario() {
     referenceEndpoint: s.referenceEndpoint || '',
     entityLabelField: s.entityLabelField || 'name',
     referenceLabelField: s.referenceLabelField || s.referenceField,
+    // 业务面板标识：前端按它决定渲染哪个业务页签（空字符串 = 没有独立业务面板）
+    businessPanel: s.businessPanel || '',
     entityField: s.entityField,
     referenceField: s.referenceField
   }

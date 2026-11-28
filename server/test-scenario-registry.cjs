@@ -166,13 +166,171 @@ check('docType 并集包含所有场景的类型（老调用方不会坏）', ()
   assert.ok(all.includes('jd'))
   assert.ok(all.includes('contract'))
   assert.ok(all.includes('standard'))
+  assert.ok(all.includes('order'))
 })
 
 // ============================================================
-// 第四组：插件独立加载
+// 第四组：第三场景（订单）与新增的 bizAttributes 概念
+//
+// 订单场景是刻意挑的「不同形态」压力测试样本：
+// 前两个场景的主体都是文档，订单的主体是**结构化数据**（金额、客户等级）。
+// 如果底座只支持「文档进文档出」，订单场景会立刻露馅。
 // ============================================================
-console.log('\n【4】场景插件独立加载')
+console.log('\n【4】第三场景：订单（不同形态的压力测试）')
 
+/**
+ * 在指定场景下加载一份全新的注册表实例。
+ *
+ * 场景是进程级状态（模块加载时读 SCENARIO 环境变量），同一进程里要测多个场景
+ * 就必须改环境变量 + 清 require 缓存重新 require。
+ *
+ * 关键：环境变量改完后**不能立刻改回去**——模块里 getScenario() 每次调用都重读
+ * process.env.SCENARIO，改回去的话刚加载的实例会立刻切回默认场景。
+ * 所以这里保持环境变量为该场景，由调用方自己决定何时切换。
+ */
+function loadRegistry(scenarioId) {
+  process.env.SCENARIO = scenarioId
+  for (const key of Object.keys(require.cache)) {
+    if (key.includes(path.sep + 'scenario-registry.js')) delete require.cache[key]
+  }
+  return require('./scenario-registry')
+}
+
+/**
+ * 在指定场景下跑一段断言。
+ *
+ * 场景是进程级状态：getScenario() 每次调用都重读 process.env.SCENARIO，
+ * 所以同一进程里没法同时持有两个场景的注册表实例。
+ * 用子进程跑是最干净的办法——每个场景一个独立进程，环境变量互不干扰，
+ * 而且更接近真实部署（SCENARIO 就是靠环境变量切的）。
+ *
+ * @param {string} scenarioId 场景 id
+ * @param {string} script 在子进程里执行的断言代码（可访问 registry、assert）
+ * @returns {{ok: boolean, output: string}}
+ */
+function runInScenario(scenarioId, script) {
+  const { execFileSync } = require('node:child_process')
+  const runner = `
+    const assert = require('node:assert')
+    const registry = require(${JSON.stringify(path.resolve(__dirname, 'scenario-registry.js'))})
+    try {
+      ${script}
+      process.stdout.write('__OK__')
+    } catch (err) {
+      process.stdout.write('__FAIL__' + (err && err.message ? err.message : String(err)))
+    }
+  `
+  try {
+    const out = execFileSync(process.execPath, ['-e', runner], {
+      env: { ...process.env, SCENARIO: scenarioId },
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    if (out.includes('__OK__')) return { ok: true, output: out }
+    return { ok: false, output: out.replace('__FAIL__', '') }
+  } catch (err) {
+    return { ok: false, output: String(err.stdout || '') + String(err.stderr || err.message) }
+  }
+}
+
+/** 在指定场景下断言：代码片段里可用 registry 与 assert */
+function checkInScenario(name, scenarioId, script) {
+  const r = runInScenario(scenarioId, script)
+  check(name, () => {
+    if (!r.ok) throw new Error(r.output.slice(0, 300))
+  })
+}
+
+checkInScenario('订单场景生效', 'order', `
+  assert.strictEqual(registry.getScenario().id, 'order')
+`)
+
+checkInScenario('订单场景的业务字段是 orderId/policyId', 'order', `
+  assert.deepStrictEqual(registry.getScenario().bizFields, ['orderId', 'policyId'])
+`)
+
+checkInScenario('白名单跟着场景变：含 orderId、不含 candidateId/contractId', 'order', `
+  const wl = registry.getBizFieldWhitelist()
+  assert.ok(wl.includes('orderId'))
+  assert.ok(!wl.includes('candidateId'))
+  assert.ok(!wl.includes('contractId'))
+  assert.ok(wl.includes('userId'), 'userId 仍必须保留')
+`)
+
+checkInScenario('订单场景的 docTypes 是 order/policy/other', 'order', `
+  assert.deepStrictEqual(registry.getScenario().docTypes, ['order', 'policy', 'other'])
+`)
+
+checkInScenario('业务属性字段（bizAttributes）是订单场景独有的一类字段', 'order', `
+  // 招聘、合同场景只有业务 id，没有结构化属性
+  assert.deepStrictEqual(registry.getScenario().bizAttributes, ['amountCents', 'customerTier'])
+`)
+
+checkInScenario('业务属性字段也进白名单（否则入库时被静默丢掉）', 'order', `
+  const wl = registry.getBizFieldWhitelist()
+  assert.ok(wl.includes('amountCents'), 'amountCents 应在白名单里')
+  assert.ok(wl.includes('customerTier'), 'customerTier 应在白名单里')
+`)
+
+checkInScenario('订单：订单不带 orderId → 报错', 'order', `
+  assert.throws(() => {
+    registry.parseScenarioBiz({ docType: 'order' })
+  }, /orderId/)
+`)
+
+checkInScenario('订单：带 orderId → 通过，且结构化属性被保留', 'order', `
+  const biz = registry.parseScenarioBiz({
+    docType: 'order',
+    orderId: 'DD-1',
+    amountCents: '5000000',
+    customerTier: '战略客户'
+  })
+  assert.strictEqual(biz.orderId, 'DD-1')
+  // 属性字段必须真的透传出去：早先只有 bizFields 时它们被静默丢掉，
+  // 接口返回 200 但字段是 null，看起来像"前端没传"
+  assert.strictEqual(biz.amountCents, 5000000)
+  assert.strictEqual(biz.customerTier, '战略客户')
+`)
+
+checkInScenario('订单：白名单外的字段不被保留', 'order', `
+  const biz = registry.parseScenarioBiz({
+    docType: 'order',
+    orderId: 'DD-1',
+    candidateId: 'C-999'
+  })
+  assert.strictEqual(biz.candidateId, undefined)
+`)
+
+checkInScenario('业务面板标识（businessPanel）由场景声明，前端据此渲染', 'order', `
+  assert.strictEqual(registry.describeScenario().businessPanel, 'orders')
+`)
+
+checkInScenario('describeScenario 下发前端需要的全部字段', 'order', `
+  const d = registry.describeScenario()
+  assert.ok(d.docTypeLabels && d.docTypeLabels.order, '缺文档类型中文标签')
+  assert.ok(d.bizFieldLabels && d.bizFieldLabels.orderId, '缺业务字段中文标签')
+  assert.ok(d.required && d.required.order === 'orderId', '缺必填规则')
+  assert.ok(d.entityEndpoint === '/api/orders', '缺业务接口路径')
+  assert.ok(d.referenceEndpoint === '/api/order-policies', '缺对照物接口路径')
+  assert.ok(d.entityLabelField, '缺实体展示字段名')
+  assert.ok(d.referenceLabelField, '缺对照物展示字段名')
+  assert.ok(Array.isArray(d.bizAttributes), '缺业务属性字段清单')
+`)
+
+checkInScenario('招聘场景的业务属性字段为空（老场景行为不变）', 'recruitment', `
+  assert.deepStrictEqual(registry.getScenario().bizAttributes, [])
+  assert.strictEqual(registry.describeScenario().businessPanel, 'candidates')
+`)
+
+checkInScenario('合同场景的业务属性字段为空（老场景行为不变）', 'contract', `
+  assert.deepStrictEqual(registry.getScenario().bizAttributes, [])
+  assert.strictEqual(registry.describeScenario().businessPanel, '')
+`)
+
+// ============================================================
+// 第五组：插件独立加载
+// ============================================================
+console.log('\n【5】场景插件独立加载')
 const { loadScenarioPlugin } = require('./scenario-tools')
 
 check('招聘插件加载成功', () => {
@@ -212,10 +370,53 @@ check('未知场景插件返回 null 而不是崩溃', () => {
   assert.strictEqual(p, null)
 })
 
+check('订单插件加载成功且工具齐全', () => {
+  const p = loadScenarioPlugin('order')
+  assert.ok(p, '插件应加载成功')
+  assert.strictEqual(p.id, 'order')
+  const names = Object.keys(p.serverTools({ userId: 'u1', sessionId: 's1' }))
+  // 4 个工具：列订单、列制度、风险评估、免审额度查询
+  assert.ok(names.includes('listOrders'))
+  assert.ok(names.includes('listOrderPolicies'))
+  assert.ok(names.includes('assessOrderRisk'))
+  // 额度查询是纯计算，不需要模型——这类工具不该过模型（更准也更省）
+  assert.ok(names.includes('checkApprovalLimit'))
+})
+
+check('订单插件提供审批工具 + 执行函数 + 文案', () => {
+  const p = loadScenarioPlugin('order')
+  const tools = p.approvalTools({ userId: 'u1', sessionId: 's1' })
+  assert.ok(Object.keys(tools).includes('updateOrderStatus'))
+  assert.strictEqual(typeof p.executeApproval, 'function')
+  assert.strictEqual(typeof p.approvalMessage, 'function')
+})
+
+check('订单插件提供入库钩子与路由', () => {
+  const p = loadScenarioPlugin('order')
+  assert.strictEqual(typeof p.onDocumentIngested, 'function')
+  assert.strictEqual(typeof p.routes, 'function')
+  const routes = p.routes({ userId: 'u1' })
+  assert.ok(routes.some(r => r.path === '/api/orders'))
+  assert.ok(routes.some(r => r.path === '/api/order-policies'))
+})
+
+check('三个场景的插件互相独立（不串工具）', () => {
+  const r = loadScenarioPlugin('recruitment')
+  const c = loadScenarioPlugin('contract')
+  const o = loadScenarioPlugin('order')
+  const rn = Object.keys(r.serverTools({ userId: 'u', sessionId: 's' }))
+  const cn = Object.keys(c.serverTools({ userId: 'u', sessionId: 's' }))
+  const on = Object.keys(o.serverTools({ userId: 'u', sessionId: 's' }))
+  assert.ok(!rn.includes('assessOrderRisk'), '招聘插件不该有订单工具')
+  assert.ok(!cn.includes('assessOrderRisk'), '合同插件不该有订单工具')
+  assert.ok(!on.includes('scoreResumeAgainstJD'), '订单插件不该有招聘工具')
+  assert.ok(!on.includes('reviewContractAgainstStandard'), '订单插件不该有合同工具')
+})
+
 // ============================================================
 // 第五组：底座不再引用任何招聘符号
 // ============================================================
-console.log('\n【5】底座与业务符号解耦（源码级断言）')
+console.log('\n【6】底座与业务符号解耦（源码级断言）')
 
 const fs = require('node:fs')
 const indexSrc = fs.readFileSync(path.join(__dirname, 'index.js'), 'utf8')
@@ -247,6 +448,36 @@ check('rag-vector.js 不再硬编码业务字段名（除场景注册表外）',
 check('index.js 通过插件加载器引用场景工具', () => {
   assert.ok(/require\('\.\/scenario-tools'\)/.test(indexSrc), '应通过 scenario-tools 加载插件')
   assert.ok(/require\('\.\/scenario-registry'\)/.test(indexSrc), '应通过 scenario-registry 取场景定义')
+})
+
+check('index.js 里没有订单业务符号（第三场景也没渗进底座）', () => {
+  for (const sym of ['ORDER_STATUS', 'upsertOrder', 'recordAssessment', 'assessOrder', 'updateOrderStatus']) {
+    assert.ok(!new RegExp(`\\b${sym}\\b`).test(indexSrc), `index.js 不该引用 ${sym}`)
+  }
+})
+
+check('index.js 里没有合同业务符号（第二场景同样没渗进底座）', () => {
+  for (const sym of ['CONTRACT_STATUS', 'upsertContract', 'recordReview', 'reviewContractAgainstStandard']) {
+    assert.ok(!new RegExp(`\\b${sym}\\b`).test(indexSrc), `index.js 不该引用 ${sym}`)
+  }
+})
+
+check('index.js 里没有「订单」这类业务词的工具定义', () => {
+  const toolDefs = indexSrc.match(/description:\s*`[^`]*订单[^`]*`/g)
+  assert.ok(!toolDefs, `index.js 不该有带"订单"的工具描述，实际命中 ${toolDefs ? toolDefs.length : 0} 处`)
+})
+
+check('底座没有硬编码任何业务字段名（三个场景的字段都不该出现在底座代码里）', () => {
+  // 这些字段名应该只出现在 scenario-registry.js 里。
+  // 底座**代码**里出现就说明有人把业务写回底座了。
+  // 注释里提到它们是可以的（解释历史与设计取舍），所以要先把注释剥掉再查。
+  const codeOnly = indexSrc
+    .replace(/\/\*[\s\S]*?\*\//g, '')   // 块注释
+    .replace(/^\s*\/\/.*$/gm, '')        // 行注释
+  for (const field of ['candidateId', 'jobId', 'contractId', 'clauseId', 'orderId', 'policyId']) {
+    const hits = codeOnly.match(new RegExp(`\\b${field}\\b`, 'g'))
+    assert.ok(!hits, `index.js 代码里不该出现业务字段 ${field}，实际 ${hits ? hits.length : 0} 处`)
+  }
 })
 
 // ============================================================

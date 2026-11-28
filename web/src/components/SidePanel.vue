@@ -17,6 +17,10 @@
       <t-tab-panel v-if="showCandidates" value="candidates" :label="term('candidate')">
         <CandidatePanel ref="candRef" @ask="forwardAsk" />
       </t-tab-panel>
+      <!-- 订单场景的业务面板：订单清单（/api/orders） -->
+      <t-tab-panel v-if="showOrders" value="orders" label="订单">
+        <OrderPanel ref="orderRef" @ask="forwardAsk" />
+      </t-tab-panel>
       <!-- 记忆是 AI 在对话里自动追加的，留在聊天页才能立刻看到刚记住的事实 -->
       <t-tab-panel value="memory" label="记忆">
         <MemoryPanel ref="memoryRef" />
@@ -29,23 +33,26 @@
 import { ref, watch, computed } from 'vue'
 import DocPanel from './DocPanel.vue'
 import CandidatePanel from './CandidatePanel.vue'
+import OrderPanel from './OrderPanel.vue'
 import MemoryPanel from './MemoryPanel.vue'
-import { branding, term, isRecruitmentScenario } from '../config/branding'
+import { branding, term, businessPanelId } from '../config/branding'
 
 // 候选人面板的「评估 / 改状态」不自己发请求，而是让上层往对话里发一句话——
 // 这样改状态仍走 interrupt 审批，不会出现「界面上点一下就把人淘汰了」的旁路。
 const emit = defineEmits<{ ask: [text: string] }>()
 
-// 业务面板的显示条件：场景是招聘，且客户没在 branding.json 里关掉。
+// 业务面板的显示条件：场景声明了要哪个面板，且客户没在 branding.json 里关掉。
 // 两个条件都要——branding 是异步加载的，场景信息晚到时这里会先 false 再变 true。
-const showCandidates = computed(() => branding.panels.candidates && isRecruitmentScenario())
+const panelId = computed(() => businessPanelId())
+const showCandidates = computed(() => panelId.value === 'candidates' && branding.panels.candidates)
+const showOrders = computed(() => panelId.value === 'orders')
 
 /**
  * 导航在 ChatView 顶部的面板切换器，这里只渲染当前面板；
  * 内部 t-tabs 保留用于内容切换与缓存，但 nav 隐藏。
  */
 const props = defineProps<{
-  activeTab?: 'docs' | 'candidates' | 'memory'
+  activeTab?: 'docs' | 'candidates' | 'orders' | 'memory'
 }>()
 
 const tab = ref(props.activeTab || 'docs')

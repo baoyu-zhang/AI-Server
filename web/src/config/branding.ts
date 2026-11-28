@@ -57,6 +57,7 @@ export interface ScenarioInfo {
   id: string
   label: string
   bizFields: string[]
+  bizAttributes: string[]
   docTypes: string[]
   docTypeLabels: Record<string, string>
   bizFieldLabels: Record<string, string>
@@ -65,6 +66,7 @@ export interface ScenarioInfo {
   referenceEndpoint: string
   entityLabelField: string
   referenceLabelField: string
+  businessPanel: string
   entityField: string
   referenceField: string
 }
@@ -110,6 +112,7 @@ export const DEFAULT_BRANDING: Branding = {
     id: 'recruitment',
     label: '招聘简历初筛',
     bizFields: ['jobId', 'candidateId'],
+    bizAttributes: [],
     docTypes: ['resume', 'jd', 'policy', 'other'],
     docTypeLabels: { resume: '简历', jd: '岗位 JD', policy: '公司制度 / 规范', other: '其他文档' },
     bizFieldLabels: { candidateId: '候选人标识', jobId: '岗位标识' },
@@ -118,6 +121,7 @@ export const DEFAULT_BRANDING: Branding = {
     referenceEndpoint: '/api/jobs',
     entityLabelField: 'name',
     referenceLabelField: 'jobId',
+    businessPanel: 'candidates',
     entityField: 'candidateId',
     referenceField: 'jobId'
   },
@@ -157,14 +161,26 @@ const LICENSE_FIELDS: (keyof LicensePublic)[] = [
 ]
 
 /**
- * 当前场景是不是招聘场景。
+ * 当前场景要渲染哪个业务面板（空字符串 = 没有独立业务面板）。
  *
- * 决定「候选人」业务面板渲不渲染：招聘场景有 /api/candidates、/api/jobs 这些接口，
- * 别的场景没有，硬渲染只会 404 + 一片空白。
- * branding.scenario 是后端下发的真值；未加载成功时保持默认 recruitment。
+ * 为什么数据驱动而不是 if (场景 === 'recruitment')：
+ * 场景多起来之后那种写法会越来越长，也容易在加新场景时漏改一处，
+ * 表现为「新场景的业务面板没渲染」或「旧场景的面板串到新场景」。
+ * 场景自己声明要哪个面板，前端只按声明渲染。
+ *
+ * 已知取值：candidates（招聘的候选人清单）、orders（订单清单）、''（无）。
+ */
+export function businessPanelId(): string {
+  return branding.scenario.businessPanel || ''
+}
+
+/**
+ * 是否要渲染候选人面板。
+ * 只有招聘场景才有候选人清单接口（/api/candidates），
+ * 别的场景渲染它只会 404 + 一片空白。
  */
 export function isRecruitmentScenario(): boolean {
-  return branding.scenario.id === 'recruitment'
+  return businessPanelId() === 'candidates'
 }
 
 /** 读取一个术语；字典缺项时回退默认值，界面不会出现 undefined */
@@ -243,13 +259,16 @@ export async function loadBranding(): Promise<void> {
         if (Array.isArray(sc.bizFields)) {
           branding.scenario.bizFields = sc.bizFields.filter((v): v is string => typeof v === 'string')
         }
+        if (Array.isArray(sc.bizAttributes)) {
+          branding.scenario.bizAttributes = sc.bizAttributes.filter((v): v is string => typeof v === 'string')
+        }
         if (Array.isArray(sc.docTypes)) {
           branding.scenario.docTypes = sc.docTypes.filter((v): v is string => typeof v === 'string')
         }
         for (const key of ['entityField', 'referenceField', 'entityEndpoint', 'referenceEndpoint',
-          'entityLabelField', 'referenceLabelField'] as const) {
+          'entityLabelField', 'referenceLabelField', 'businessPanel'] as const) {
           const value = sc[key]
-          if (typeof value === 'string' && value) branding.scenario[key] = value
+          if (typeof value === 'string') branding.scenario[key] = value
         }
         for (const key of ['docTypeLabels', 'bizFieldLabels', 'required'] as const) {
           const value = sc[key]

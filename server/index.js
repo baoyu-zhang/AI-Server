@@ -1389,11 +1389,18 @@ app.post('/agui', aguiRateLimit, async (req, res) => {
         // MCP 工具没有 fileName/candidateId 这类字段，就用工具名当 target、参数进 detail，
         // 否则外部工具的拒绝记录会变成一条查不到对象的空审计。
         const isMcp = call.name.startsWith('mcp__')
+        // 审计 target 要能指到具体那个业务对象。
+        // 业务字段名随场景变（招聘 candidateId、合同 contractId、订单 orderId），
+        // 写死一个就等于把某个行业焊进底座——别的场景的审计会指不到对象。
+        const scenarioBizFields = require('./scenario-registry').getScenario().bizFields || []
+        const bizTarget = scenarioBizFields
+          .map(field => call.input?.[field])
+          .find(v => v !== undefined && v !== null && v !== '')
         recordAudit({
           userId,
           ip: req.ip,
           action: `tool.${call.name}.rejected`,
-          target: String(call.input?.fileName || call.input?.candidateId || (isMcp ? call.name : '')),
+          target: String(call.input?.fileName || bizTarget || (isMcp ? call.name : '')),
           detail: { approved: false, ...(isMcp ? { args: call.input } : {}) }
         })
         output = '用户拒绝了该操作，未执行'
@@ -1878,13 +1885,18 @@ function removeFileQuietly(filePath) {
 /**
  * 决定本次入库最终使用的文件名。
  * 同名文档有两种完全不同的含义，必须分开处理：
- *   ① 同一个业务对象重新上传（docType / jobId / candidateId 完全一致）→ 沿用原名，覆盖旧片段，幂等；
+ *   ① 同一个业务对象重新上传（docType + 业务标签完全一致）→ 沿用原名，覆盖旧片段，幂等；
  *   ② 不同业务对象的同名文件（两个候选人都叫「简历.md」）→ 加序号另存。
  *      不加序号的话，后面那句 deleteDocument(fileName) 会把前一个人的简历删掉——
  *      这是"上传即覆盖"最危险的副作用，而且在单候选人测试时永远发现不了。
  * 判断依据只能是业务标签，不能靠文件名：文件名是给人看的，业务标签才是身份。
+ *
+ * 业务标签有哪些、叫什么，由当前场景决定（见 scenario-registry 的 bizFields）。
+ * 写死 jobId/candidateId 就等于把招聘焊进底座——换场景时幂等判断会失效，
+ * 后果是「同一张订单传两次被当成两个对象」，覆盖机制直接失灵。
+ *
  * @param {string} fileName 原始文件名
- * @param {{docType?: string, jobId?: string, candidateId?: string}} biz
+ * @param {{docType?: string, userId?: string}} biz
  * @returns {Promise<string>}
  */
 async function resolveDocName(fileName, biz) {
@@ -1892,10 +1904,15 @@ async function resolveDocName(fileName, biz) {
   // 否则 B 传「简历.md」会被 A 的同名文件顶成 -2，自己看着莫名其妙的文件名
   const docs = await getDocuments(biz.userId)
   const sameName = docs.filter(doc => doc.fileName === fileName)
+  // 当前场景声明的业务字段：招聘是 jobId/candidateId，合同是 contractId/clauseId，
+  // 订单是 orderId/policyId。用声明来比对，底座不需要知道具体是哪个行业的字段。
+  const scenario = require('./scenario-registry').getScenario()
+  const bizFields = scenario.bizFields || []
   // 同一业务对象 = 业务标签 + 归属都一致；无主旧文档（userId undefined）与带主的新上传不算同主
   const sameOwner = sameName.some(doc =>
-    doc.docType === biz.docType && doc.jobId === biz.jobId && doc.candidateId === biz.candidateId
-    && doc.userId === biz.userId
+    doc.docType === biz.docType &&
+    bizFields.every(field => doc[field] === biz[field]) &&
+    doc.userId === biz.userId
   )
   if (!sameName.length || sameOwner) return fileName
 

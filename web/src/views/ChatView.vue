@@ -295,7 +295,7 @@ import { ref, computed, reactive, watch, nextTick, onMounted, onUnmounted } from
 import { useMediaQuery } from '@vueuse/core'
 import { useRouter } from 'vue-router'
 // 第二阶段：品牌单例。窄屏顶栏不再写死「知识库助手」，改由数据卷里的 branding.json 决定
-import { branding, term, isRecruitmentScenario } from '../config/branding'
+import { branding, term, businessPanelId } from '../config/branding'
 // 引入聊天 store（管理消息列表、loading 状态等）
 import { useChatStore, USER_META, ASSISTANT_META, isPlanState, setAuthResetHandler } from '../store/chat'
 // AG-UI 事件里的消息 / 中断类型（真正的请求由 chatEngine 发出）
@@ -336,12 +336,19 @@ const docDrawerVisible = ref(false)
 /**
  * 布局改版：原来 8 个页签挤在 268px 侧栏里，表头被截断、按钮要横向滚动才看得到。
  * 现在导航放到顶部，聊天区常驻，面板按需从右侧展开（420px 宽）。
- * 面板选项与 SidePanel 的 t-tab-panel value 一一对应；候选人按品牌配置隐藏。
+ * 面板选项与 SidePanel 的 t-tab-panel value 一一对应；业务面板按场景渲染。
  */
-type PanelValue = 'docs' | 'candidates' | 'memory'
+type PanelValue = 'docs' | 'candidates' | 'orders' | 'memory'
 const panelOptions = computed(() => {
   const items: { value: PanelValue; label: string }[] = [{ value: 'docs', label: '文档' }]
-  if (branding.panels.candidates && isRecruitmentScenario()) items.push({ value: 'candidates', label: term('candidate') })
+  // 业务面板按场景声明渲染：招聘显示候选人，订单显示订单，其他场景不显示。
+  const panelId = businessPanelId()
+  if (panelId === 'candidates' && branding.panels.candidates) {
+    items.push({ value: 'candidates', label: term('candidate') })
+  }
+  if (panelId === 'orders') {
+    items.push({ value: 'orders', label: '订单' })
+  }
   items.push({ value: 'memory', label: '记忆' })
   return items
 })
