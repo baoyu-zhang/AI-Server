@@ -62,11 +62,11 @@ function verifyInvite(code, stored) {
   return expected.length === actual.length && crypto.timingSafeEqual(expected, actual)
 }
 
-/** 对外可见的租户记录：绝不把 inviteHash 泄漏给列表/管理接口，只给 hasInvite 标志。 */
+/** 对外可见的租户记录：绝不把 inviteHash / 加密 Key 泄漏给列表接口，只给 has* 标志。 */
 function publicTenant(record) {
   if (!record) return null
-  const { inviteHash, ...rest } = record
-  return { ...rest, hasInvite: Boolean(inviteHash) }
+  const { inviteHash, providerKey, ...rest } = record
+  return { ...rest, hasInvite: Boolean(inviteHash), hasProviderKey: Boolean(providerKey) }
 }
 
 function assertInviteCode(code) {
@@ -218,6 +218,124 @@ function getTenantDailyTokenLimit(id) {
   return v == null ? 0 : Math.max(0, Math.floor(Number(v)))
 }
 
+// ===== 租户级模型白名单与自带 Key（BYOK）=====
+// 白名单：客户买的是"指定模型套餐"（如只开放便宜的 chat 档）时，平台要能锁住可选范围。
+// 空数组/未设置 = 全部开放，与 limits 同一套"没配就不限制"的零回归约定。
+//
+// 自带 Key：大客户用自己的 DeepSeek 账号计费，平台只收席位费不赚 token 差价。
+// Key 存进注册表就必须加密——tenants.json 会被运维 cat、会跟着备份走，裸放等于泄漏。
+// 加密方案：AES-256-GCM，密钥来自 data/.tenant-secret（首次使用时自动生成 32 字节随机
+// 值并落盘）。为什么不用环境变量：.env 要人手动配，忘了配就全体明文回退，比自动生成
+// 危险得多；为什么不用系统 keychain：Docker/云主机场景没有统一方案，文件 + 0600 权限
+// 是跨环境最稳的下限。备份策略里 .tenant-secret 与 tenants.json 同目录同进退，
+// 只要备份完整就能解密。
+
+const SECRET_FILE = path.join(PATHS.DATA_DIR, '.tenant-secret')
+let cachedSecret = null
+
+function getSecretKey() {
+  if (cachedSecret) return cachedSecret
+  try {
+    const hex = fs.readFileSync(SECRET_FILE, 'utf8').trim()
+    if (/^[0-9a-f]{64}$/.test(hex)) {
+      cachedSecret = Buffer.from(hex, 'hex')
+      return cachedSecret
+    }
+  } catch (err) { /* ENOENT 走生成 */ }
+  // 首次生成：32 字节随机数写成 0600 权限的文件（只有运行用户可读）
+  const key = crypto.randomBytes(32)
+  fs.mkdirSync(path.dirname(SECRET_FILE), { recursive: true })
+  const fd = fs.openSync(SECRET_FILE, 'w', 0o600)
+  fs.writeSync(fd, key.toString('hex') + '\n')
+  fs.closeSync(fd)
+  cachedSecret = key
+  return cachedSecret
+}
+
+/** AES-256-GCM 加密。格式 enc$v1$<iv>$<tag>$<ciphertext>，全部 hex。 */
+function encryptSecret(plain) {
+  const iv = crypto.randomBytes(12)
+  const cipher = crypto.createCipheriv('aes-256-gcm', getSecretKey(), iv)
+  const enc = Buffer.concat([cipher.update(String(plain), 'utf8'), cipher.final()])
+  return `enc$v1$${iv.toString('hex')}$${cipher.getAuthTag().toString('hex')}$${enc.toString('hex')}`
+}
+
+function decryptSecret(stored) {
+  if (typeof stored !== 'string' || !stored.startsWith('enc$v1$')) return null
+  const [, , ivHex, tagHex, dataHex] = stored.split('$')
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getSecretKey(), Buffer.from(ivHex, 'hex'))
+    decipher.setAuthTag(Buffer.from(tagHex, 'hex'))
+    return Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]).toString('utf8')
+  } catch {
+    // 解密失败多半是 .tenant-secret 换了/丢了——宁可报"没配 Key"也不能拿错 Key 去调模型
+    return null
+  }
+}
+
+function findRawTenant(id) {
+  return readRegistry().tenants.find(t => t.id === id) || null
+}
+
+/**
+ * 设置租户可用模型白名单。传空数组/空值 = 清除（恢复全部可选）。
+ * 只存模型 id 字符串，是否合法由调用方（管理路由）对照 models 注册表校验，
+ * 本层不做——tenant.js 是地基模块，不该反向依赖 models.js。
+ */
+function setTenantAllowedModels(id, models) {
+  assertTenantId(id)
+  const data = readRegistry()
+  const record = data.tenants.find(t => t.id === id)
+  if (!record) throw new Error(`租户不存在：${id}`)
+  const list = Array.isArray(models)
+    ? models.map(m => String(m).trim()).filter(Boolean)
+    : []
+  if (list.length) record.allowedModels = [...new Set(list)] // 去重保序
+  else delete record.allowedModels
+  writeRegistry(data)
+  return publicTenant(record)
+}
+
+/** 读租户模型白名单。无记录/未设置 → []（全部开放）。 */
+function getTenantAllowedModels(id) {
+  if (!id || id === DEFAULT_TENANT) return []
+  return Array.isArray(findRawTenant(id)?.allowedModels)
+    ? findRawTenant(id).allowedModels.slice()
+    : []
+}
+
+/** 设置租户自带的 LLM API Key。传空 = 清除，回落平台自己的 Key。 */
+function setTenantProviderKey(id, apiKey) {
+  assertTenantId(id)
+  const data = readRegistry()
+  const record = data.tenants.find(t => t.id === id)
+  if (!record) throw new Error(`租户不存在：${id}`)
+  const key = String(apiKey ?? '').trim()
+  if (key) record.providerKey = encryptSecret(key)
+  else delete record.providerKey
+  writeRegistry(data)
+  return publicTenant(record)
+}
+
+/**
+ * 读租户自带的 LLM API Key（解密后的明文）。没有 → null。
+ * 明文只在进程内传给模型客户端，绝不进日志/接口响应。
+ */
+function getTenantProviderKey(id) {
+  if (!id || id === DEFAULT_TENANT) return null
+  return decryptSecret(findRawTenant(id)?.providerKey)
+}
+
+/** 删除租户：只移注册表。库文件由调用方（管理路由）先落盘备份再清理。 */
+function deleteTenant(id) {
+  assertTenantId(id)
+  const data = readRegistry()
+  const idx = data.tenants.findIndex(t => t.id === id)
+  if (idx === -1) throw new Error(`租户不存在：${id}`)
+  data.tenants.splice(idx, 1)
+  writeRegistry(data)
+}
+
 /**
  * 在一个指定租户的上下文里跑一段异步逻辑。
  * 阶段 1 主要给测试脚本和运维脚本用——业务请求暂时还不会带 tenantId，
@@ -252,6 +370,11 @@ module.exports = {
   setTenantInvite,
   setTenantLimits,
   getTenantDailyTokenLimit,
+  setTenantAllowedModels,
+  getTenantAllowedModels,
+  setTenantProviderKey,
+  getTenantProviderKey,
+  deleteTenant,
   verifyTenantInvite,
   runWithTenant
 }

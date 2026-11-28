@@ -22,6 +22,7 @@ const { listMemories } = require('./memory-store') // 跨会话长期记忆（�
 const { resolveModel, DEFAULT_MODEL, MODEL_REASONING, MODEL_FAST, MODEL_VISION } = require('./models') // 模型注册表与选模型规则
 const { SAFETY_INSTRUCTIONS } = require('./prompt-guard') // Prompt 注入防护：资料≠指令的常驻边界
 const { createFallbackMiddleware } = require('./model-fallback') // 建流失败时换模型重试一次
+const tenant = require('./tenant') // 租户上下文与自带 Key（BYOK）：客户端按租户 Key 走
 
 // ===== 1. 可调参数：全部支持环境变量覆盖，避免硬编码 =====
 // 单独抽出来的意义：改模型 / 改预算不用碰逻辑代码，出问题也能用环境变量快速回滚。
@@ -369,21 +370,28 @@ function attachImagesToLastUserMessage(messages, images, options = {}) {
   return list
 }
 
-// ===== 3. 模型客户端：懒加载，只创建一次 =====
-let deepseekClient = null
+// ===== 3. 模型客户端：按 API Key 缓存 =====
+// 以前是全局单例（platformKey -> 一个 client）。租户自带 Key（BYOK）之后，
+// 不同租户要用不同 Key 调 DeepSeek，单例会让客户 A 的用量记到平台账上——
+// 这不是实现细节，是计费正确性问题。改成 Map<apiKey, client>：
+// 用哪个 Key 由"当前租户配了什么"决定，没配就用平台自己的 Key（老行为不变）。
+let deepseekClients = new Map()
 
 /**
- * 懒加载 DeepSeek 客户端，缺少 key 时给出明确错误而不是启动即崩。
- * 如果在模块加载时就 createDeepSeek()，.env 缺 key 会让整个服务起不来，
- * 而且报错信息毫无指向性；懒加载把错误推迟到第一次请求，并能说清缺的是什么。
+ * 取当前上下文应该用的模型客户端。
+ * 租户在注册表里配了 providerKey（加密存储）→ 用租户自己的 Key；
+ * 没配 / 默认租户 / 注册表读不到 → 回落 DEEPSEEK_API_KEY，与改造前逐字节一致。
  */
 function getDeepSeekClient() {
-  if (!deepseekClient) {
-    const apiKey = process.env.DEEPSEEK_API_KEY
-    if (!apiKey) throw new Error('.env 缺少 DEEPSEEK_API_KEY')
-    deepseekClient = createDeepSeek({ apiKey })
+  const tenantId = tenant.getTenantId()
+  const apiKey = (tenantId && tenantId !== tenant.DEFAULT_TENANT
+    ? tenant.getTenantProviderKey(tenantId)
+    : null) || process.env.DEEPSEEK_API_KEY
+  if (!apiKey) throw new Error('.env 缺少 DEEPSEEK_API_KEY')
+  if (!deepseekClients.has(apiKey)) {
+    deepseekClients.set(apiKey, createDeepSeek({ apiKey }))
   }
-  return deepseekClient
+  return deepseekClients.get(apiKey)
 }
 
 /**

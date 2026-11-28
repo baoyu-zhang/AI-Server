@@ -45,6 +45,21 @@ const { getBranding } = require('./branding') // 第二阶段：运行时品牌�
 const { licenseGate } = require('./license') // 第二阶段：许可状态与可选的到期停用闸门
 const { resolveTenant, describeTenantMode } = require('./tenant-resolve') // 多租户阶段 2a：把请求绑定到租户库（无租户头→默认库）
 const { router: tenantAdminRouter, requireDefaultTenant } = require('./tenant-admin-routes') // 多租户管理接口（仅默认库 admin）
+const tenantMod = require('./tenant') // 租户注册表（模型白名单等套餐配置的读取方）
+const tenant = tenantMod // 统一命名：下面各处用 tenant.xxx
+
+/**
+ * 当前请求租户的模型白名单。默认租户 / 未配置 → 空数组（全部开放）。
+ * 抽成函数而不是每处内联 tenant.getTenantAllowedModels(tenant.getTenantId())：
+ * 三处调用（/api/models、/agui、/v1）语义相同，改口径只动这一处。
+ */
+function tenantAllowedModels() {
+  try {
+    return tenant.getTenantAllowedModels(tenant.getTenantId())
+  } catch {
+    return [] // 注册表异常时宁可不限制（回落平台默认行为），也不能把所有人挡死
+  }
+}
 
 // ===== RBAC 引导：启动时按环境变量准备管理员账号 =====
 // 为什么启动时做而不是注册时：注册时判断"是不是第一个用户"很脆弱（重装库、
@@ -1188,7 +1203,17 @@ app.post('/agui', aguiRateLimit, async (req, res) => {
   if (rawModel && !isKnownModel(rawModel)) {
     return res.status(400).json({
       error: `未知模型：${rawModel}`,
-      available: listModels().map(m => m.id)
+      available: tenantAllowedModels().length ? tenantAllowedModels() : listModels().map(m => m.id)
+    })
+  }
+  // 租户模型白名单：套餐只开放部分模型时，绕过前端直接打接口也拿不到——
+  // 白名单校验必须落在这里（服务端入口）而不是只靠前端下拉过滤。
+  // /agui 报 400 并把 available 限定在白名单内，租户用户能看到"我能用哪些"。
+  const allowed = tenantAllowedModels()
+  if (rawModel && allowed.length && !allowed.includes(rawModel)) {
+    return res.status(400).json({
+      error: `当前套餐未开通模型：${rawModel}`,
+      available: allowed
     })
   }
   const requestedModel = rawModel || undefined // 空字符串按"没指定"处理
@@ -2214,6 +2239,19 @@ app.post('/v1/chat/completions', requireAuth, compatRateLimit, async (req, res) 
   // 策略是"认识就用、不认识就回落默认"，绝不报错——报错会直接破坏兼容端点的初衷
   // （客户端改个 base_url 就跑不起来）。响应里的 model 始终回真实模型名，便于排查。
   const requestedModel = isKnownModel(req.body?.model) ? req.body.model : undefined
+  // 兼容端点同样受租户模型白名单约束。与 /agui 的差异：这里按 OpenAI 习惯返回
+  // model 类错误体（客户端 SDK 按字段解析），语义仍是 400 拒绝而不是静默回落——
+  // 套餐没开的模型"悄悄换成别的"会让客户账单和预期对不上。
+  const tenantAllowed = tenantAllowedModels()
+  if (requestedModel && tenantAllowed.length && !tenantAllowed.includes(requestedModel)) {
+    return res.status(400).json({
+      error: {
+        message: `当前套餐未开通模型：${requestedModel}`,
+        type: 'invalid_request_error',
+        code: 'model_not_allowed'
+      }
+    })
+  }
   // 深度思考：OpenAI 协议没有对应字段，支持两种扩展写法，都取不到就用服务端默认：
   //   x_thinking: true/false          —— 本项目自己的约定，最明确
   //   reasoning_effort: 'none'|'minimal' → 关；low/medium/high → 开（对齐 OpenAI 的语义习惯）
@@ -2425,7 +2463,13 @@ app.get('/api/audit', (req, res) => {
 // 顺带让前端拿到 reasoning / vision 两个能力位，自己做"深度思考"开关与图片联动。
 app.get('/api/models', (req, res) => {
   try {
-    res.json({ ok: true, default: DEFAULT_MODEL, data: listModels() })
+    // 租户白名单过滤：套餐只开放部分模型时，前端下拉直接看不到没开的选项——
+    // 但白名单的强制校验在 /agui、/v1 入口（不信任前端），这里只是"少显示"。
+    const allowed = tenantAllowedModels()
+    const data = allowed.length ? listModels().filter(m => allowed.includes(m.id)) : listModels()
+    // 全被过滤光（白名单配错，比如只写了已下线的模型名）时兜底回全量，
+    // 否则租户用户连一个模型都选不了，问题会表现为"发消息报错"很难排查
+    res.json({ ok: true, default: DEFAULT_MODEL, data: data.length ? data : listModels() })
   } catch (err) {
     console.error('读取模型列表失败', err)
     res.status(500).json({ error: err.message })

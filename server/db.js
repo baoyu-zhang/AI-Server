@@ -403,6 +403,20 @@ function closeAll() {
 }
 
 /**
+ * 关闭单个租户的连接并从缓存移除。给"删除租户"用：不先关连接就改名/删目录，
+ * SQLite 的 WAL/-shm 句柄还开着，删完进程里残留的缓存连接再写一次就会把
+ * 已删除的路径重新建出来——那才是真事故。之后对该租户的访问会走 getTenantDb
+ * 重新打开（此时注册表已无记录，直接报"租户未注册"，符合预期）。
+ */
+function closeForTenant(id) {
+  const instance = tenantDbs.get(id)
+  if (!instance) return false
+  tenantDbs.delete(id)
+  try { instance.close() } catch (err) { console.warn(`[db] 关闭租户 ${id} 的库失败：${err.message}`) }
+  return true
+}
+
+/**
  * 路由代理：业务代码看到的还是那个 db.prepare()/db.exec()，
  * 实际执行的是当前租户对应的连接。close() 特判为关闭全部，
  * 否则优雅关闭只会关掉默认库，租户库的 WAL 会留在磁盘上。
@@ -412,6 +426,7 @@ const router = new Proxy({}, {
     if (prop === 'getDefault') return () => defaultDb
     if (prop === 'getForTenant') return getTenantDb
     if (prop === 'getOpenTenants') return () => [...tenantDbs.keys()]
+    if (prop === 'closeForTenant') return closeForTenant
     if (prop === 'closeAll') return closeAll
     if (prop === 'close') return closeAll
     const instance = getTenantDb(tenant.getTenantId())
