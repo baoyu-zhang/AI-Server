@@ -38,6 +38,7 @@
 | `chat-core.js` | 411 | 聊天主链路：裁剪/附件/选模型/发起流（协议细节零依赖） |
 | `models.js` | 148 | 模型注册表与降级链（快速/思考/视觉三档） |
 | `model-fallback.js` | 91 | 单供应商多模型降级（主模型挂了自动切） |
+| `model-provider.js` | 新 | 模型接入点唯一出口：`DEEPSEEK_BASE_URL` 切客户内网网关（vLLM/one-api），三处建 provider 全走这里 |
 | `mcp-client.js` | 412 | MCP 工具客户端：stdio/http/sse 三种传输、审批标记 |
 | `mcp-demo-server.js` | 65 | 测试用玩具 MCP server（已从交付配置摘除，仅验收用） |
 

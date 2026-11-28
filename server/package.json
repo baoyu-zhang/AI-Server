@@ -35,7 +35,8 @@
     "verify:all": "bash ../scripts/verify-all.sh",
     "restore": "node restore.js --restore",
     "restore:list": "node restore.js --list",
-    "restore:verify": "node restore.js --verify"
+    "restore:verify": "node restore.js --verify",
+    "test:model-provider": "node test-model-provider.cjs"
   },
   "keywords": [],
   "author": "",

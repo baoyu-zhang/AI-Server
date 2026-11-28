@@ -182,7 +182,11 @@ app.get('/api/health', (req, res) => {
     // 只用 BM25 关键词检索。运维用 mode 一眼判断客户现场是不是"缺模型降级"状态。
     retrievalMode: require('./rag-vector').getEmbeddingMode(),
     // 多租户入口配置：生产上线后 curl /api/health 一眼确认 Host 模式和域名白名单是否真的生效
-    tenantMode: describeTenantMode()
+    tenantMode: describeTenantMode(),
+    // 模型接入点：内网私有化部署时连的是客户自己的大模型网关（DEEPSEEK_BASE_URL），
+    // 现场排障第一件事就是看这个字段——endpoint=custom 说明已切到内网网关，
+    // official 说明还在连官方地址（客户机如果不出网，这里就会暴露问题）。
+    modelEndpoint: require('./model-provider').describeProvider()
   })
 })
 // ===== 会话图片读取（签名 URL，不走 Authorization 头）=====
@@ -2771,6 +2775,11 @@ const server = app.listen(PORT, () => { // 启动 HTTP 服务并监听端口
   if (process.env.NODE_ENV === 'production' && tenantMode.hostMode && !tenantMode.baseDomain) {
     log.warn('[tenant] TENANT_HOST_MODE=1 但未设 TENANT_BASE_DOMAIN：任意 Host 头都能选租户，生产务必设置域名白名单')
   }
+  // 模型接入点：内网私有化部署连客户自建网关（DEEPSEEK_BASE_URL），公有云走官方地址。
+  // 启动时打一行，是因为"配置写了但没生效"在现场只能靠这个确认——.env 改了忘重启、
+  // 或者变量名拼错，都会在这里暴露成 endpoint=official。
+  const modelEndpoint = require('./model-provider').describeProvider()
+  log.info(`[model] 接入点：${modelEndpoint.endpoint}${modelEndpoint.baseURL ? ' (' + modelEndpoint.baseURL + ')' : ''}`, modelEndpoint)
   // 离线体检：启动时就明确当前检索模式，避免"上线后第一次检索才发现没模型"的现场排障。
   // 这是三层方案的第③层——自检结果同时进 /api/health 的 retrievalMode 字段。
   log.info('[embedding] 检索模式：' + require('./rag-vector').describeEmbeddingMode())

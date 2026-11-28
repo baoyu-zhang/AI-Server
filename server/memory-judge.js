@@ -33,7 +33,7 @@ require('dotenv').config({ path: path.join(__dirname, '.env') })
 // 与 score-resume.js 同一个理由：用 generateText + Output.object，
 // generateObject 在 AI SDK 7 已 deprecated。
 const { generateText, Output } = require('ai')
-const { createDeepSeek } = require('@ai-sdk/deepseek')
+const modelProvider = require('./model-provider') // 模型接入点唯一出口：内网网关（DEEPSEEK_BASE_URL）在这里生效
 const { z } = require('zod')
 
 /**
@@ -157,7 +157,7 @@ async function judgeMemory(content, candidates = []) {
   const list = (candidates || []).slice(0, MAX_CANDIDATES)
   try {
     const { output } = await generateText({
-      model: createDeepSeek({ apiKey: process.env.DEEPSEEK_API_KEY })(MODEL_JUDGE),
+      model: modelProvider.createProvider(process.env.DEEPSEEK_API_KEY)(MODEL_JUDGE),
       output: Output.object({ schema: judgeSchema }),
       prompt: buildPrompt(text, list),
       temperature: 0 // 记忆判定要可复现：同一条记忆判两次结果必须一致
@@ -210,7 +210,7 @@ async function extractFacts(text) {
 
   try {
     const { output } = await generateText({
-      model: createDeepSeek({ apiKey: process.env.DEEPSEEK_API_KEY })(MODEL_JUDGE),
+      model: modelProvider.createProvider(process.env.DEEPSEEK_API_KEY)(MODEL_JUDGE),
       output: Output.object({ schema: extractSchema }),
       prompt: `从下面这段内容里抽取"值得长期记住的事实"。
 

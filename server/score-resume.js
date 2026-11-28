@@ -31,7 +31,7 @@ require('dotenv').config({ path: path.join(__dirname, '.env') }) // 单独 requi
 // 用 generateText + Output.object 而不是 generateObject：后者在 AI SDK 7 已标记 deprecated
 // （运行时会打印 [AISDK_DEP_GENERATE_OBJECT]），前者是当前推荐的写法。
 const { generateText, Output } = require('ai')
-const { createDeepSeek } = require('@ai-sdk/deepseek')
+const modelProvider = require('./model-provider') // 模型接入点唯一出口：内网网关（DEEPSEEK_BASE_URL）在这里生效
 const { z } = require('zod')
 const { searchVector } = require('./rag-vector')
 
@@ -417,7 +417,7 @@ async function scoreResumeAgainstJD({ candidateId, jobId, query = '岗位要求 
   const jdText = jdAll.map((item, i) => `[JD片段${i + 1}] ${item.content}`).join('\n\n')
 
   const { output } = await generateText({
-    model: createDeepSeek({ apiKey: process.env.DEEPSEEK_API_KEY })(MODEL_JUDGE),
+    model: modelProvider.createProvider(process.env.DEEPSEEK_API_KEY)(MODEL_JUDGE),
     output: Output.object({ schema: judgeSchema }), // 结构化输出，模型返回的一定是符合 schema 的对象
     prompt: buildPrompt({ candidateId, jobId, resumeText, jdText }),
     // 温度 0：评测的是"同一份材料是否稳定给出同一结论"，不允许随机性

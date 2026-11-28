@@ -15,7 +15,7 @@
 const path = require('path')
 require('dotenv').config({ path: path.join(__dirname, '.env') }) // 单独 require 本模块时（如写单测）也能读到 .env
 const { streamText, stepCountIs, wrapLanguageModel } = require('ai') // 流式生成 + 工具步数上限 + 模型中间件（降级用）
-const { createDeepSeek } = require('@ai-sdk/deepseek') // DeepSeek 模型提供方
+const modelProvider = require('./model-provider') // 模型接入点唯一出口：内网网关（DEEPSEEK_BASE_URL）在这里生效
 const { getEncoding } = require('js-tiktoken') // BPE 分词器，用于近似统计 token
 const { getSessionFiles, getSessionImages } = require('./session-files') // 会话级临时附件
 const { listMemories } = require('./memory-store') // 跨会话长期记忆（按用户维度）
@@ -381,6 +381,11 @@ let deepseekClients = new Map()
  * 取当前上下文应该用的模型客户端。
  * 租户在注册表里配了 providerKey（加密存储）→ 用租户自己的 Key；
  * 没配 / 默认租户 / 注册表读不到 → 回落 DEEPSEEK_API_KEY，与改造前逐字节一致。
+ *
+ * 接入地址（baseURL）由 DEEPSEEK_BASE_URL 决定，不设就是官方地址。
+ * 缓存键必须把 baseURL 一起带上：内网客户改网关地址后如果没重启进程，
+ * 光按 apiKey 命中缓存就会继续用旧地址，请求打到老网关上——现场表现为
+ * "配置明明改了却不生效"，是这个改造最容易踩的坑。
  */
 function getDeepSeekClient() {
   const tenantId = tenant.getTenantId()
@@ -388,10 +393,12 @@ function getDeepSeekClient() {
     ? tenant.getTenantProviderKey(tenantId)
     : null) || process.env.DEEPSEEK_API_KEY
   if (!apiKey) throw new Error('.env 缺少 DEEPSEEK_API_KEY')
-  if (!deepseekClients.has(apiKey)) {
-    deepseekClients.set(apiKey, createDeepSeek({ apiKey }))
+  const baseURL = modelProvider.resolveBaseUrl()
+  const cacheKey = `${baseURL || 'official'}::${apiKey}`
+  if (!deepseekClients.has(cacheKey)) {
+    deepseekClients.set(cacheKey, modelProvider.createProvider(apiKey))
   }
-  return deepseekClients.get(apiKey)
+  return deepseekClients.get(cacheKey)
 }
 
 /**

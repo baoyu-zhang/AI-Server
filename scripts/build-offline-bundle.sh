@@ -10,7 +10,7 @@ set -euo pipefail
 #   ├── BUILD-INFO.txt      镜像架构 / 构建机架构 / 构建时间，现场排 exec format error 用
 #   ├── LICENSE             仓版权属声明（商业许可，不是开源许可）
 #   ├── CHANGELOG.md        本版本变更与已知限制
-#   ├── docs/操作手册.md     一页纸：部署、管理员、备份恢复、换品牌、常见故障
+#   ├── docs/操作手册.md     内网私有化部署手册：交付清单、部署步骤、验收清单、故障速查
 #   ├── docs/legal/         协议四件套 + 法务待确认清单（模板草案，需法务审核）
 #   ├── templates/          branding / license / mcp 三份配置示例（改成客户自己的值）
 #   └── SHA256SUMS          除自身外所有文件的校验和，客户机校验完整性用
@@ -212,7 +212,8 @@ echo "        （镜像已导入，切勿加 --build：离线包内没有源码�
 echo "     5) 浏览器访问：http://<服务器IP>:3000"
 echo "     6) 可选换品牌：把 templates/branding.example.json 改成 branding.json 放进数据卷，重启即生效"
 echo ""
-echo "   随包文档：docs/操作手册.md（照抄执行）、docs/legal/（协议草案，需法务审核）、"
+echo "   随包文档：docs/操作手册.md（内网私有化部署手册：交付清单、部署、验收清单、故障速查）、"
+echo "             docs/legal/（协议草案，需法务审核）、"
 echo "             CHANGELOG.md（本版本已知限制）、LICENSE（商业权属声明）"
 echo ""
 echo "   ⚠️ 提醒 1：离线包内不含 .env / branding.json / license.json，也不含任何真实密钥；"
