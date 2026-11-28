@@ -133,6 +133,7 @@
         >
           <template #opsUsageCell="{ row }">
             <t-link theme="primary" hover="color" @click="openUsageDetail(row.tenantId)">明细</t-link>
+            <t-link theme="primary" hover="color" style="margin-left: 12px" @click="openBill(row.tenantId)">账单</t-link>
             <t-link v-if="row.tenantId !== 'default'" theme="primary" hover="color" style="margin-left: 12px" @click="exportTenant(row.tenantId)">导出</t-link>
           </template>
           <template #empty><span class="tenant-panel__empty">暂无数据</span></template>
@@ -147,6 +148,41 @@
         <t-table :data="usageDetail.byModel" :columns="detailColumns" row-key="model" size="small" :bordered="false" />
         <h4 class="tenant-panel__sub">按天</h4>
         <t-table :data="usageDetail.byDay" :columns="dayColumns" row-key="day" size="small" :bordered="false" />
+      </t-loading>
+    </t-dialog>
+
+    <!-- 月度账单：结算凭据。口径与金额全部由服务端算好，前端只负责展示 -->
+    <t-dialog
+      v-model:visible="billVisible"
+      :header="`月度账单 — ${bill.tenant?.name || bill.tenantId}（${bill.month || ''}）`"
+      :footer="false"
+      width="720px"
+    >
+      <t-loading :loading="billLoading">
+        <div class="tenant-panel__bill">
+          <div class="tenant-panel__bill-picker">
+            <span class="tenant-panel__bill-label">账期</span>
+            <t-select v-model="billMonth" :options="billMonthOptions" size="small" style="width: 140px" @change="reloadBill" />
+          </div>
+          <div class="tenant-panel__bill-total">
+            <span class="tenant-panel__bill-label">本期费用</span>
+            <span class="tenant-panel__bill-amount">{{ money(bill.totals?.costCNY) }}</span>
+            <span class="tenant-panel__bill-mode">{{ bill.billingMode === 'byok' ? '客户自带 Key · 平台侧成本 0' : '平台计费' }}</span>
+          </div>
+          <p class="tenant-panel__hint">{{ bill.billingNote }}</p>
+          <p v-if="bill.pricing?.asOf" class="tenant-panel__hint">
+            单价版本 {{ bill.pricing.asOf }} · {{ bill.pricing.peakWindows }} · {{ bill.pricing.note }}
+          </p>
+
+          <h4 class="tenant-panel__sub">按天</h4>
+          <t-table :data="bill.byDay || []" :columns="billDayColumns" row-key="day" size="small" :bordered="false" />
+
+          <h4 class="tenant-panel__sub">按模型</h4>
+          <t-table :data="bill.byModel || []" :columns="billModelColumns" row-key="model" size="small" :bordered="false" />
+
+          <h4 class="tenant-panel__sub">按成员</h4>
+          <t-table :data="bill.byUser || []" :columns="billUserColumns" row-key="userId" size="small" :bordered="false" />
+        </div>
       </t-loading>
     </t-dialog>
 
@@ -204,7 +240,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { MessagePlugin } from 'tdesign-vue-next'
 import type { PrimaryTableCol } from 'tdesign-vue-next'
 import { authHeaders, clearAuth } from '../api/auth'
@@ -236,8 +272,25 @@ interface ModelItem { id: string; label: string; description?: string }
 interface UsageRow {
   tenantId: string; name?: string; status?: string; error?: string
   tokens: number; runs: number; todayTokens: number
-  byModel: { model: string; runs: number; tokens: number }[]
-  byDay: { day: string; tokens: number; runs: number }[]
+  inputTokens?: number; outputTokens?: number
+  costCNY?: number
+  billingMode?: 'platform' | 'byok'
+  byModel: { model: string; runs: number; tokens: number; inputTokens?: number; outputTokens?: number; costCNY?: number }[]
+  byDay: { day: string; tokens: number; runs: number; costCNY?: number }[]
+}
+
+/** 月度账单：服务端算好的结算结果，前端只展示、不改口径 */
+interface BillRow {
+  month: string
+  tenantId?: string
+  tenant?: { id: string; name: string }
+  billingMode: 'platform' | 'byok'
+  billingNote: string
+  pricing?: { currency: string; asOf: string; source: string; peakWindows: string; note: string }
+  totals?: { runs: number; tokens: number; inputTokens: number; outputTokens: number; costCNY: number }
+  byDay: { day: string; runs: number; tokens: number; costCNY: number }[]
+  byModel: { model: string; runs: number; tokens: number; costCNY: number }[]
+  byUser: { userId: string; username: string | null; runs: number; tokens: number; costCNY: number }[]
 }
 
 const tenants = ref<TenantRecord[]>([])
@@ -399,6 +452,13 @@ const usageLoading = ref(false)
 const usageRows = ref<UsageRow[]>([])
 const usageDetailTenant = ref('')
 const usageDetail = ref<UsageRow>({ tenantId: '', tokens: 0, runs: 0, todayTokens: 0, byModel: [], byDay: [] })
+const billVisible = ref(false)
+const billLoading = ref(false)
+const billMonth = ref('')
+const bill = ref<BillRow>({ month: '', billingMode: 'platform', billingNote: '', byDay: [], byModel: [], byUser: [] })
+
+/** 金额展示：账单上出现 ¥0.003 这种数字会让人怀疑系统，统一两位小数 */
+const money = (n?: number) => `¥${(n ?? 0).toFixed(2)}`
 
 const usageColumns: PrimaryTableCol<UsageRow>[] = [
   { colKey: 'tenantId', title: '租户', width: 150, fixed: 'left' },
@@ -411,20 +471,47 @@ const usageColumns: PrimaryTableCol<UsageRow>[] = [
     colKey: 'tokens', title: '近 7 日 token', width: 120,
     cell: (_h: any, { row }: any) => (row.tokens ?? 0).toLocaleString()
   },
+  {
+    colKey: 'costCNY', title: '近 7 日费用', width: 110,
+    cell: (_h: any, { row }: any) => (row.billingMode === 'byok' ? '客户自付' : money(row.costCNY))
+  },
   { colKey: 'runs', title: '轮次', width: 80 },
-  { colKey: 'ops', title: '操作', width: 130, cell: 'opsUsageCell' }
+  { colKey: 'ops', title: '操作', width: 170, cell: 'opsUsageCell' }
 ]
 
-const detailColumns: PrimaryTableCol<{ model: string; runs: number; tokens: number }>[] = [
+const detailColumns: PrimaryTableCol<{ model: string; runs: number; tokens: number; costCNY?: number }>[] = [
   { colKey: 'model', title: '模型' },
   { colKey: 'runs', title: '轮次', width: 90 },
-  { colKey: 'tokens', title: 'token', width: 130, cell: (_h: any, { row }: any) => row.tokens.toLocaleString() }
+  { colKey: 'tokens', title: 'token', width: 130, cell: (_h: any, { row }: any) => row.tokens.toLocaleString() },
+  { colKey: 'costCNY', title: '费用', width: 100, cell: (_h: any, { row }: any) => money(row.costCNY) }
 ]
 
-const dayColumns: PrimaryTableCol<{ day: string; runs: number; tokens: number }>[] = [
+const dayColumns: PrimaryTableCol<{ day: string; runs: number; tokens: number; costCNY?: number }>[] = [
   { colKey: 'day', title: '日期' },
   { colKey: 'runs', title: '轮次', width: 90 },
-  { colKey: 'tokens', title: 'token', width: 130, cell: (_h: any, { row }: any) => row.tokens.toLocaleString() }
+  { colKey: 'tokens', title: 'token', width: 130, cell: (_h: any, { row }: any) => row.tokens.toLocaleString() },
+  { colKey: 'costCNY', title: '费用', width: 100, cell: (_h: any, { row }: any) => money(row.costCNY) }
+]
+
+const billDayColumns: PrimaryTableCol<BillRow['byDay'][number]>[] = [
+  { colKey: 'day', title: '日期', width: 110 },
+  { colKey: 'runs', title: '轮次', width: 80 },
+  { colKey: 'tokens', title: 'token', width: 120, cell: (_h: any, { row }: any) => row.tokens.toLocaleString() },
+  { colKey: 'costCNY', title: '费用', width: 100, cell: (_h: any, { row }: any) => money(row.costCNY) }
+]
+
+const billModelColumns: PrimaryTableCol<BillRow['byModel'][number]>[] = [
+  { colKey: 'model', title: '模型' },
+  { colKey: 'runs', title: '轮次', width: 80 },
+  { colKey: 'tokens', title: 'token', width: 120, cell: (_h: any, { row }: any) => row.tokens.toLocaleString() },
+  { colKey: 'costCNY', title: '费用', width: 100, cell: (_h: any, { row }: any) => money(row.costCNY) }
+]
+
+const billUserColumns: PrimaryTableCol<BillRow['byUser'][number]>[] = [
+  { colKey: 'username', title: '成员', cell: (_h: any, { row }: any) => row.username || row.userId.slice(0, 8) },
+  { colKey: 'runs', title: '轮次', width: 80 },
+  { colKey: 'tokens', title: 'token', width: 120, cell: (_h: any, { row }: any) => row.tokens.toLocaleString() },
+  { colKey: 'costCNY', title: '费用', width: 100, cell: (_h: any, { row }: any) => money(row.costCNY) }
 ]
 
 async function openUsageOverview() {
@@ -453,6 +540,50 @@ async function openUsageDetail(tenantId: string) {
     usageLoading.value = false
   }
 }
+
+/**
+ * 打开月度账单。默认看**当前月**（进行中的账期，运营最常问「这个月花了多少」），
+ * 上个月等历史账期靠账期选择器切换。
+ * 金额与口径全部由服务端算：前端自己算一遍的话，两边口径迟早对不上。
+ */
+async function openBill(tenantId: string) {
+  billVisible.value = true
+  bill.value.tenantId = tenantId
+  billMonth.value = currentMonth()
+  await reloadBill()
+}
+
+/** 切换账期后重新拉账单 */
+async function reloadBill() {
+  if (!bill.value.tenantId) return
+  billLoading.value = true
+  try {
+    const data = await request<BillRow>(`/api/admin/tenants/${bill.value.tenantId}/bill?month=${billMonth.value}`)
+    bill.value = { ...data, tenantId: bill.value.tenantId }
+  } catch (e) {
+    MessagePlugin.error(e instanceof Error ? e.message : '加载账单失败')
+  } finally {
+    billLoading.value = false
+  }
+}
+
+/** 当前账期（北京时间口径的月份字符串） */
+function currentMonth(): string {
+  const now = new Date()
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+}
+
+/** 可选账期：最近 12 个月（含当月） */
+const billMonthOptions = computed(() => {
+  const now = new Date()
+  const list: { label: string; value: string }[] = []
+  for (let i = 0; i < 12; i++) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1)
+    const value = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+    list.push({ label: i === 0 ? `${value}（本月）` : value, value })
+  }
+  return list
+})
 
 /** 导出租户库快照：带登录头 fetch blob，浏览器侧触发下载（不能直接 window.open，会丢鉴权头） */
 async function exportTenant(tenantId: string) {
@@ -642,6 +773,46 @@ onMounted(load)
     color: var(--td-text-color-placeholder);
     margin: 0;
     line-height: 1.6;
+  }
+
+  /* 账期选择器：账单要能查历史月份，不能只锁死一个月 */
+  &__bill-picker {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* 账单顶部：本期费用是大数字，一眼看到钱 */
+  &__bill {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  &__bill-total {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    padding: 12px 16px;
+    border-radius: var(--td-radius-medium);
+    background: var(--td-bg-color-container-hover);
+  }
+
+  &__bill-label {
+    font-size: var(--td-font-size-body-small);
+    color: var(--td-text-color-secondary);
+  }
+
+  &__bill-amount {
+    font-size: var(--td-font-size-title-large);
+    font-weight: 700;
+    color: var(--td-brand-color);
+  }
+
+  &__bill-mode {
+    margin-left: auto;
+    font-size: var(--td-font-size-body-small);
+    color: var(--td-text-color-placeholder);
   }
 
   &__actions {

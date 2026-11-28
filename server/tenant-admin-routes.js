@@ -30,6 +30,7 @@ const path = require('node:path')
 const tenant = require('./tenant')
 const db = require('./db')
 const models = require('./models')
+const pricing = require('./pricing') // 模型单价表：把 token 折算成钱
 const { recordAudit } = require('./audit')
 
 const router = Router()
@@ -126,6 +127,34 @@ function parseDays(req) {
   return Number.isFinite(n) && n >= 1 ? Math.min(Math.floor(n), 90) : 7
 }
 
+/**
+ * 月份区间 → 毫秒时间戳。
+ *
+ * 边界按**北京时间**切：北京时间的月初 00:00 对应 UTC 前一天 16:00。
+ * 这里用固定 -8 小时偏移算，而不是 localtime——账单必须有一套明确的时区口径，
+ * 不能随服务器在哪台机器上跑而变。
+ *
+ * @param {number} offset 相对当前月的偏移：0=本月，-1=上个月
+ * @param {string} [monthStr] 指定月份 'YYYY-MM'（给了就忽略 offset）
+ */
+function monthRange(offset = 0, monthStr = null) {
+  const now = new Date()
+  let y = now.getUTCFullYear()
+  let m = now.getUTCMonth() + 1
+  if (monthStr) {
+    y = Number(monthStr.slice(0, 4))
+    m = Number(monthStr.slice(5, 7))
+  } else {
+    m += offset
+    while (m < 1) { m += 12; y -= 1 }
+    while (m > 12) { m -= 12; y += 1 }
+  }
+  const month = `${y}-${String(m).padStart(2, '0')}`
+  const startMs = Date.UTC(y, m - 1, 1) - 8 * 3600 * 1000
+  const endMs = Date.UTC(m === 12 ? y + 1 : y, m === 12 ? 0 : m, 1) - 8 * 3600 * 1000
+  return { month, startMs, endMs }
+}
+
 function startOfToday() {
   const d = new Date()
   d.setHours(0, 0, 0, 0)
@@ -136,8 +165,12 @@ function startOfToday() {
  * 查一个租户库的用量汇总。传 DatabaseSync 实例而不是租户 id：
  * 停用租户的库 getForTenant 会拒绝打开，但报表恰恰最需要看停用前的历史账——
  * 所以由调用方决定怎么拿到连接（停用租户直接按文件路径开只读场景留待将来）。
+ *
+ * @param {object} instance 租户库连接
+ * @param {number} sinceMs 统计起点
+ * @param {{byok?:boolean}} opts byok=true 时只统计 token 不折算金额（客户用自己的 Key 付费，平台成本为 0）
  */
-function queryTenantUsage(instance, sinceMs) {
+function queryTenantUsage(instance, sinceMs, opts = {}) {
   const totals = instance.prepare(`
     SELECT COALESCE(SUM(total_tokens), 0) AS tokens, COUNT(*) AS runs
     FROM model_usage WHERE created_at >= ?
@@ -146,22 +179,46 @@ function queryTenantUsage(instance, sinceMs) {
     SELECT COALESCE(SUM(total_tokens), 0) AS tokens
     FROM model_usage WHERE created_at >= ?
   `).get(startOfToday())
-  const byModel = instance.prepare(`
-    SELECT model, COUNT(*) AS runs, COALESCE(SUM(total_tokens), 0) AS tokens
-    FROM model_usage WHERE created_at >= ? GROUP BY model ORDER BY tokens DESC
-  `).all(sinceMs)
-  const byDay = instance.prepare(`
-    SELECT date(created_at / 1000, 'unixepoch', 'localtime') AS day,
-           COALESCE(SUM(total_tokens), 0) AS tokens, COUNT(*) AS runs
+  // 按「模型 × 北京自然日 × 北京小时」分桶：单价分峰谷定价，笼统按天算价会有肉眼可见的偏差。
+  // 时间戳存的是毫秒，SQLite 的 strftime 要秒，所以先除 1000；'+8 hours' 固定成北京时间，
+  // 账单口径不随服务器所在机房变化。
+  const buckets = instance.prepare(`
+    SELECT model,
+           strftime('%Y-%m-%d', created_at / 1000, 'unixepoch', '+8 hours') AS day,
+           strftime('%H', created_at / 1000, 'unixepoch', '+8 hours') AS hour,
+           COUNT(*) AS runs,
+           COALESCE(SUM(input_tokens), 0) AS inputTokens,
+           COALESCE(SUM(output_tokens), 0) AS outputTokens,
+           COALESCE(SUM(total_tokens), 0) AS tokens
     FROM model_usage WHERE created_at >= ?
-    GROUP BY day ORDER BY day
+    GROUP BY model, day, hour
   `).all(sinceMs)
+
+  const priced = pricing.priceBuckets(buckets)
+  // BYOK 租户：钱由客户自己的 DeepSeek 账号付，平台这边成本为 0
+  const costCNY = opts.byok ? 0 : priced.costCNY
+  const byModel = priced.byModel.map(m => (opts.byok ? { ...m, costCNY: 0 } : m))
+  const byDay = priced.byDay.map(d => (opts.byok ? { ...d, costCNY: 0 } : d))
+  const totalsIn = buckets.reduce((a, b) => a + b.inputTokens, 0)
+  const totalsOut = buckets.reduce((a, b) => a + b.outputTokens, 0)
+
   return {
     tokens: totals.tokens,
     runs: totals.runs,
     todayTokens: today.tokens,
-    byModel: byModel.map(r => ({ model: r.model, runs: r.runs, tokens: r.tokens })),
-    byDay: byDay.map(r => ({ day: r.day, tokens: r.tokens, runs: r.runs }))
+    inputTokens: totalsIn,
+    outputTokens: totalsOut,
+    costCNY,
+    billingMode: opts.byok ? 'byok' : 'platform',
+    byModel: byModel.map(r => ({
+      model: r.model,
+      runs: r.runs,
+      tokens: r.tokens,
+      inputTokens: r.inputTokens,
+      outputTokens: r.outputTokens,
+      costCNY: r.costCNY
+    })),
+    byDay: byDay.map(r => ({ day: r.day, runs: r.runs, tokens: r.tokens, costCNY: r.costCNY }))
   }
 }
 
@@ -172,12 +229,19 @@ router.get('/usage', (req, res) => {
   const data = rows.map(t => {
     try {
       const instance = t.id === tenant.DEFAULT_TENANT ? db.getDefault() : db.getForTenant(t.id)
-      return { tenantId: t.id, name: t.name, status: t.status || 'active', ...queryTenantUsage(instance, since) }
+      const byok = Boolean(t.hasProviderKey)
+      return {
+        tenantId: t.id,
+        name: t.name,
+        status: t.status || 'active',
+        billingMode: byok ? 'byok' : 'platform',
+        ...queryTenantUsage(instance, since, { byok })
+      }
     } catch (err) {
-      return { tenantId: t.id, name: t.name, status: t.status || 'unknown', error: err.message, tokens: 0, runs: 0, todayTokens: 0, byModel: [], byDay: [] }
+      return { tenantId: t.id, name: t.name, status: t.status || 'unknown', error: err.message, tokens: 0, runs: 0, todayTokens: 0, costCNY: 0, byModel: [], byDay: [] }
     }
   })
-  res.json({ ok: true, days: parseDays(req), data })
+  res.json({ ok: true, days: parseDays(req), pricing: pricing.pricingMeta(), data })
 })
 
 /** 单租户明细：总览表格点"明细"后展示按模型/按天拆分。 */
@@ -187,7 +251,120 @@ router.get('/:id/usage', (req, res) => {
     const record = tenant.getTenant(id) || (id === tenant.DEFAULT_TENANT ? { id, name: '默认租户' } : null)
     if (!record) return res.status(404).json({ error: `租户不存在：${id}` })
     const instance = id === tenant.DEFAULT_TENANT ? db.getDefault() : db.getForTenant(id)
-    res.json({ ok: true, days: parseDays(req), tenant: record, ...queryTenantUsage(instance, Date.now() - parseDays(req) * 86400000) })
+    const byok = Boolean(record.hasProviderKey)
+    res.json({
+      ok: true,
+      days: parseDays(req),
+      tenant: record,
+      billingMode: byok ? 'byok' : 'platform',
+      pricing: pricing.pricingMeta(),
+      ...queryTenantUsage(instance, Date.now() - parseDays(req) * 86400000, { byok })
+    })
+  } catch (err) {
+    res.status(400).json({ error: err.message })
+  }
+})
+
+/**
+ * ===== 月度账单 =====
+ *
+ * 为什么单开一个接口而不是让前端自己拼：账单是**要发给客户的正式凭据**，
+ * 它必须由服务端一次性算出来——口径（哪个价、哪个时间段、含不含节假日）只有一处定义，
+ * 前端拿到的就是最终结果，避免两边各算一遍对不上。
+ *
+ * 与「用量报表」的区别：报表是运营看的趋势（近 N 天），账单是结算用的凭证（自然月 + 金额 + 按人拆分）。
+ */
+router.get('/:id/bill', (req, res) => {
+  try {
+    const id = req.params.id
+    const record = tenant.getTenant(id) || (id === tenant.DEFAULT_TENANT ? { id, name: '默认租户' } : null)
+    if (!record) return res.status(404).json({ error: `租户不存在：${id}` })
+
+    // month 参数形如 2026-11；缺省取上个月（账单通常在次月出）
+    const month = /^\d{4}-\d{2}$/.test(req.query?.month || '')
+      ? req.query.month
+      : monthRange(-1).month
+    const { startMs, endMs } = monthRange(0, month)
+
+    const instance = id === tenant.DEFAULT_TENANT ? db.getDefault() : db.getForTenant(id)
+    const byok = Boolean(record.hasProviderKey)
+
+    // 按 (模型, 自然日, 小时) 分桶：峰谷定价要求精确到小时
+    const buckets = instance.prepare(`
+      SELECT model, user_id AS userId,
+             strftime('%Y-%m-%d', created_at / 1000, 'unixepoch', '+8 hours') AS day,
+             strftime('%H', created_at / 1000, 'unixepoch', '+8 hours') AS hour,
+             COUNT(*) AS runs,
+             COALESCE(SUM(input_tokens), 0) AS inputTokens,
+             COALESCE(SUM(output_tokens), 0) AS outputTokens,
+             COALESCE(SUM(total_tokens), 0) AS tokens
+      FROM model_usage WHERE created_at >= ? AND created_at < ?
+      GROUP BY model, user_id, day, hour
+    `).all(startMs, endMs)
+
+    const priced = pricing.priceBuckets(buckets)
+
+    // 按人拆分：账单要能落到具体人头，否则"是谁用掉的"无法追溯
+    const byUserMap = new Map()
+    for (const b of buckets) {
+      const at = Date.parse(`${b.day}T${String(b.hour).padStart(2, '0')}:00:00Z`) - 8 * 3600 * 1000
+      const { cost } = pricing.computeCost({
+        model: b.model,
+        inputTokens: b.inputTokens,
+        outputTokens: b.outputTokens,
+        at
+      })
+      if (!byUserMap.has(b.userId)) {
+        byUserMap.set(b.userId, { userId: b.userId, username: null, runs: 0, tokens: 0, inputTokens: 0, outputTokens: 0, costCNY: 0 })
+      }
+      const u = byUserMap.get(b.userId)
+      u.runs += b.runs
+      u.tokens += b.tokens
+      u.inputTokens += b.inputTokens
+      u.outputTokens += b.outputTokens
+      u.costCNY += cost
+    }
+    // 用户名从租户库的 users 表取（查不到就留 null，不影响出账）
+    const byUser = [...byUserMap.values()].map(u => {
+      let username = null
+      try {
+        const row = instance.prepare('SELECT username FROM users WHERE id = ?').get(u.userId)
+        username = row?.username || null
+      } catch (err) {
+        // 查不到用户名不该让整张账单失败（用户可能被删了），但要留下痕迹便于排查
+        console.warn('[bill] 用户名查询失败', { userId: u.userId, error: err?.message })
+      }
+      return { ...u, username, costCNY: byok ? 0 : Math.round(u.costCNY * 100) / 100 }
+    }).sort((a, b) => b.costCNY - a.costCNY)
+
+    const totals = {
+      runs: buckets.reduce((a, b) => a + b.runs, 0),
+      tokens: buckets.reduce((a, b) => a + b.tokens, 0),
+      inputTokens: buckets.reduce((a, b) => a + b.inputTokens, 0),
+      outputTokens: buckets.reduce((a, b) => a + b.outputTokens, 0),
+      costCNY: byok ? 0 : priced.costCNY
+    }
+
+    recordAudit({
+      userId: req.user?.userId, actor: req.user?.username, action: 'admin.tenant_bill',
+      target: id, ip: req.ip, detail: { month, costCNY: totals.costCNY }
+    })
+
+    res.json({
+      ok: true,
+      month,
+      tenant: { id, name: record.name },
+      billingMode: byok ? 'byok' : 'platform',
+      // BYOK 租户：钱由客户自己的账号付给 DeepSeek，平台侧不产生成本，账单只列用量
+      billingNote: byok
+        ? '该租户使用自带 Key，费用由客户直接支付给模型厂商，平台侧成本为 0'
+        : '按 DeepSeek 官方单价折算（输入按缓存未命中价估算）',
+      pricing: pricing.pricingMeta(),
+      totals,
+      byDay: priced.byDay.map(d => ({ ...d, costCNY: byok ? 0 : d.costCNY })),
+      byModel: priced.byModel.map(m => ({ ...m, costCNY: byok ? 0 : m.costCNY })),
+      byUser
+    })
   } catch (err) {
     res.status(400).json({ error: err.message })
   }
