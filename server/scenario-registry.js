@@ -1,0 +1,187 @@
+/**
+ * 场景注册表 —— 把「业务场景」和「平台底座」解耦的��一入口。
+ *
+ * ===== 为什么要有这个文件 =====
+ *
+ * 改造前，业务字段（docType / jobId / candidateId）是硬编码在底座三处的：
+ *   ① rag-vector.js 的 batchInsertEmbedding 白名单（只写这四个字段）
+ *   ② rag-vector.js 的 getCandidates / getJobs（按 candidateId / jobId 聚合）
+ *   ③ index.js 的 parseDocBiz（校验规则写死"简历必须带 candidateId"）
+ * 结果是：换一个行业（比如从招聘换到合同审查），必须去改底座代码。
+ * 这在私有化交付里是致命的——每个客户都要动一次核心代码，交付成本和风险都压不下去。
+ *
+ * ===== 解法 =====
+ *
+ * 把「业务字段叫什么、允许多少种文档类型、某类文档必须带哪个业务 id」
+ * 抽成**场景定义**（scenario）。底座只认三个通用概念：
+ *   - bizFields：业务 id 字段的清单（招聘是 jobId/candidateId，合同审查是 contractId）
+ *   - docTypes：该场景允许的文档类型枚举
+ *   - requiredField：某类文档必须携带的业务 id 字段
+ *
+ * 新增一个场景 = 新增一个 scenario 定义文件 + 一个工具插件文件，
+ * 底座代码一行都不用动。这就是「一次开发，多次交付」的技术前提。
+ *
+ * ===== 为什么默认仍然是招聘 =====
+ *
+ * 招聘场景已经端到端验证过（真实客户 demo-client 跑通过完整闭环），
+ * 换成别的会破坏已有行为。所以默认场景 = recruitment，
+ * 由 SCENARIO 环境变量切换。不设环境变量时行为与改造前逐字节一致。
+ *
+ * ===== 兼容策略 =====
+ *
+ * 1. 白名单从「固定四个字段」改为「场景声明的字段 + 固定保留 userId」。
+ *    userId 是数据隔离锚点，任何场景都不能去掉——去掉就等于没有权限隔离。
+ * 2. 老数据（只有 docType/jobId/candidateId，没有新字段）照常能检索：
+ *    元数据里没有的字段就是 undefined，matchesFilter 匹配不上而已，不报错。
+ * 3. DOC_TYPES 合并了所有场景的 docType 并集，保证老调用方传 'resume' 仍然合法。
+ */
+
+// ========== 场景定义表 ==========
+// 每个场景必须声明：
+//   id：场景标识，SCENARIO 环境变量用这个值选中
+//   label：中文名，用于日志和健康检查展示
+//   bizFields：业务 id 字段清单（不含 userId，那是隔离锚点，永远保留）
+//   docTypes：该场景允许的文档类型
+//   required：{ docType: 必填业务字段名 }，表示这类文档必须带这个 id
+//   entityField：该场景的主实体字段名（合同审查是 contractId），
+//               用于「列出某类实体」的通用工具
+
+const SCENARIOS = {
+  recruitment: {
+    id: 'recruitment',
+    label: '招聘简历初筛',
+    bizFields: ['jobId', 'candidateId'],
+    docTypes: ['resume', 'jd', 'policy', 'other'],
+    required: {
+      resume: 'candidateId',
+      jd: 'jobId'
+    },
+    // 主实体字段：listCandidates 这类「列出实体清单」工具按它聚合
+    entityField: 'candidateId',
+    // 次实体字段（对照物）：listJobs 按它聚合
+    referenceField: 'jobId',
+    // 主实体的文档类型：列对照物时要排除它
+    // （简历也可以标 jobId 表示"投的是这个岗"，不排除的话一个岗位的片段数会混进几十段简历正文）
+    entityDocType: 'resume',
+    // 对照物的文档类型
+    referenceDocType: 'jd'
+  },
+
+  contract: {
+    id: 'contract',
+    label: '合同条款审查',
+    // 关键差异：业务字段名与招聘完全不同，证明字段是可配置的而非写死的
+    bizFields: ['contractId', 'clauseId'],
+    docTypes: ['contract', 'standard', 'policy', 'other'],
+    required: {
+      contract: 'contractId'
+    },
+    entityField: 'contractId',
+    // 次实体字段（对照物）：标准模板按 clauseId 聚合
+    referenceField: 'clauseId',
+    // 主实体类型 = 'contract'：列标准模板时要排除合同自身的片段
+    // （合同正文也可能带 clauseId，不排除的话一个模板的"片段数"里会混进几十段合同正文）
+    entityDocType: 'contract',
+    // 对照物类型 = 'standard'
+    referenceDocType: 'standard'
+  }
+}
+
+const DEFAULT_SCENARIO = 'recruitment'
+
+/**
+ * 取当前生效的场景。
+ * SCENARIO 环境变量未设或写了不存在的 id → 回落到默认场景（招聘）。
+ * 不抛异常：场景配错不该让整个服务起不来，最多退回到已验证的行为。
+ * @returns {object} 场景定义对象
+ */
+function getScenario() {
+  const wanted = String(process.env.SCENARIO || '').trim()
+  if (wanted && SCENARIOS[wanted]) return SCENARIOS[wanted]
+  if (wanted) {
+    console.warn(`[scenario] 未知场景「${wanted}」，回落到默认场景 ${DEFAULT_SCENARIO}`)
+  }
+  return SCENARIOS[DEFAULT_SCENARIO]
+}
+
+/**
+ * 当前场景允许写入的元数据字段白名单。
+ * 固定包含 userId —— 它是数据隔离锚点，不是业务字段，任何场景都不能去掉。
+ * @returns {string[]} 字段名数组
+ */
+function getBizFieldWhitelist() {
+  const scenario = getScenario()
+  // 去重：万一某场景把 userId 也写进 bizFields
+  return Array.from(new Set([...scenario.bizFields, 'userId']))
+}
+
+/**
+ * 所有场景的 docType 并集。
+ * 为什么要并集而不是当前场景的：老调用方（前端、评测脚本）传的 'resume'
+ * 在切到合同场景后仍然要能传，否则历史数据管理界面会坏掉。
+ * @returns {string[]}
+ */
+function getAllDocTypes() {
+  const set = new Set()
+  for (const s of Object.values(SCENARIOS)) {
+    for (const t of s.docTypes) set.add(t)
+  }
+  return Array.from(set)
+}
+
+/**
+ * 校验上传请求的业务标签，返回规范化后的字段。
+ * 校验规则来自当前场景的 required 声明——换场景不用改这里。
+ * @param {object} body 请求体（表单字段）
+ * @returns {object} 规范化后的业务字段
+ * @throws {Error} 校验不通过
+ */
+function parseScenarioBiz(body) {
+  const scenario = getScenario()
+  const biz = {}
+
+  // docType：必须是某个场景声明过的类型，否则忽略（不报错，保持老行为）
+  const wantedType = String(body?.docType || '').trim()
+  if (getAllDocTypes().includes(wantedType)) biz.docType = wantedType
+
+  // 业务 id 字段：按当前场景的 bizFields 清单逐个读取
+  for (const field of scenario.bizFields) {
+    const value = String(body?.[field] || '').trim()
+    if (value) biz[field] = value
+  }
+
+  // 必填校验：某类文档必须带它对应的业务 id
+  const requiredField = scenario.required[biz.docType]
+  if (requiredField && !biz[requiredField]) {
+    const label = biz.docType === 'resume' ? '简历' : biz.docType === 'jd' ? '岗位 JD' : biz.docType
+    throw new Error(`${label}必须带 ${requiredField}（${scenario.label}的业务标识）`)
+  }
+
+  return biz
+}
+
+/**
+ * 供健康检查与前端展示：当前场景的概况。
+ * @returns {object}
+ */
+function describeScenario() {
+  const s = getScenario()
+  return {
+    id: s.id,
+    label: s.label,
+    bizFields: [...s.bizFields],
+    docTypes: [...s.docTypes],
+    entityField: s.entityField,
+    referenceField: s.referenceField
+  }
+}
+
+module.exports = {
+  SCENARIOS,
+  DEFAULT_SCENARIO,
+  getScenario,
+  getBizFieldWhitelist,
+  getAllDocTypes,
+  parseScenarioBiz,
+  describeScenario
+}

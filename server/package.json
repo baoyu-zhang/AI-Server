@@ -37,7 +37,10 @@
     "restore:list": "node restore.js --list",
     "restore:verify": "node restore.js --verify",
     "test:model-provider": "node test-model-provider.cjs",
-    "test:offline-e2e": "node e2e-offline-chat.mjs"
+    "test:offline-e2e": "node e2e-offline-chat.mjs",
+    "test:scenario": "node test-scenario-registry.cjs",
+    "test:contract": "node test-contract-review.cjs",
+    "test:e2e-scenario": "node e2e-second-scenario.mjs"
   },
   "keywords": [],
   "author": "",

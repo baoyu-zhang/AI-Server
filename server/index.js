@@ -11,14 +11,15 @@ const { EventEncoder } = require('@ag-ui/encoder') // AG-UI 官方 SSE 事件编
 const fs = require('fs') // 用于清理解析后的临时文件
 const path = require('path') // 用于解析上传文件的后缀名
 const { UPLOAD_DIR, ALLOWED_EXTS, LEGACY_EXTS, IMAGE_EXTS, extractFileText, splitTextIntoChunks } = require('./rag-utils')
-const { initVectorStore, batchInsertEmbedding, searchVector, getDocuments, getDocumentContext, getCandidates, getJobs, deleteDocument } = require('./rag-vector')
+const { initVectorStore, batchInsertEmbedding, searchVector, getDocuments, getDocumentContext, deleteDocument } = require('./rag-vector')
 const { addSessionFile, addSessionImage, hydrateSessionImages, deleteSessionFile, getSessionFiles, getSessionImages, searchSessionFiles, getSessionFileContext } = require('./session-files')
 const { saveImage, readImage, deleteImage, pruneImages, urlFor, verify: verifyImageSig } = require('./image-store') // 会话图片落盘 + 签名 URL
 const { prepareChatStream, MAX_CONTEXT_TOKENS } = require('./chat-core') // 聊天主链路（裁剪/附件/选模型/streamText）
 const { buildPlan, advancePlan, settlePlan } = require('./plan-core') // 多步骤计划状态机（纯函数，离线 golden set 共用同一份）
 const { listModels, isKnownModel, DEFAULT_MODEL } = require('./models') // 可选模型注册表（前端下拉的数据源）
+const { loadScenarioPlugin } = require('./scenario-tools') // 场景工具插件加载器：业务场景与平台底座的解耦点
+const { describeScenario } = require('./scenario-registry') // 场景注册表：业务字段名由场景决定
 const { scanInjection, injectionWarning } = require('./prompt-guard') // 检索片段的注入扫描与就地警告
-const { scoreResumeAgainstJD } = require('./score-resume') // 招聘场景的领域能力：简历 × JD 匹配度评估
 const { weatherReport } = require('./weather') // 天气查询：短超时 + 换连接重试 + 去重缓存（单测 test-weather.cjs）
 const { authRouter, requireAuth, hashPassword } = require('./auth') // 注册/登录 + 全局鉴权闸门
 const { recordAudit, listAudit } = require('./audit') // 操作审计：谁批准了什么写操作
@@ -111,13 +112,6 @@ function requireAdmin(req, res, next) {
   }
   next()
 }
-const {
-  CANDIDATE_STATUS, // 状态白名单，工具入参的 enum 与写库校验共用一份
-  listCandidates: listCandidateRecords,
-  upsertCandidate,
-  updateCandidateStatus,
-  recordScore
-} = require('./candidates-store')
 const app = express() // 创建 Express 应用实例
 const PORT = process.env.PORT || 3000 // 服务端口：Railway 会注入 PORT，本地默认 3000
 // P0 启动自检：生产模式下弱口令 / 缺密钥 / 数据目录不可写，直接让进程起不来
@@ -187,6 +181,10 @@ app.get('/api/health', (req, res) => {
     // 现场排障第一件事就是看这个字段——endpoint=custom 说明已切到内网网关，
     // official 说明还在连官方地址（客户机如果不出网，这里就会暴露问题）。
     modelEndpoint: require('./model-provider').describeProvider(),
+    // 当前生效的业务场景：私有化交付时用来确认「这台机器配的是哪个场景」。
+    // 场景决定了业务字段名（招聘用 candidateId、合同用 contractId）和
+    // 挂载了哪些业务工具——排障时先看这个字段，就知道该查哪套工具。
+    scenario: describeScenario(),
     // 当前环境实际会交给模型的工具清单。
     // 直接复用 createTools，而不是另写一份名字数组——两者逻辑一旦漂移，
     // 就会出现「health 说天气开着、实际根本没挂」这种误导性诊断结果。
@@ -255,6 +253,10 @@ if (fs.existsSync(WEB_DIST)) {
 }
 
 app.use(requireAuth)
+
+// 场景路由挂载：放在 requireAuth 之后，插件路由和底座路由享受完全相同的鉴权保护。
+// 场景的业务数据接口（候选人/岗位/合同等）由插件提供，底座不感知业务字段。
+registerScenarioRoutes()
 
 // P2：账号自助 / 记忆管理 / 会话删除 / 用户停用，自动受上面这层鉴权保护。
 // Router 只匹配自己那 6 条路径，未命中会 next() 落到后面的既有路由，不冲突。
@@ -648,90 +650,12 @@ function createTools(sessionId, userId, hooks = {}) {
       }
     }),
 
-    // ---- 招聘场景①：候选人 / 岗位清单（"模型拿不到 id" 的解药）----
-    // 为什么必须先有这个工具再注册评分工具：
-    // 模型看不到向量库里的 metadata，它只知道用户口中的"张三"。如果没有查询入口，
-    // 它只能猜一个 candidateId 去调评分——猜错了返回"材料缺失"，用户看到的就是"它不会用"。
-    listCandidates: tool({
-      description: `列出知识库里已经有简历的候选人，含 candidateId、应聘岗位、当前状态和最近一次评分。
-            用户问"有哪些候选人""这个岗位有几个人""谁还没面试"时必须调用；
-            需要给某人评分但不知道 candidateId 时，也要先调用它拿 id，不要猜。`,
-      inputSchema: z.object({
-        // 状态白名单来自 candidates-store，和写库校验共用一份，避免两处枚举漂移
-        status: z.enum(CANDIDATE_STATUS).optional().describe('只看某个状态的候选人，不传则返回全部')
-      }),
-      async execute({ status }) {
-        // 两路数据合并：向量库决定"谁有简历"，JSON 表决定"状态和分数"
-        // 两路都按 userId 圈定：只列"自己的 + 鉴权前的无主旧数据"
-        const [resumes, records] = await Promise.all([
-          getCandidates(userId),
-          listCandidateRecords({ userId })
-        ])
-        const byId = new Map(records.map(item => [item.candidateId, item]))
-        let list = resumes.map(resume => {
-          const record = byId.get(resume.key)
-          return {
-            candidateId: resume.key,
-            // 展示名优先用登记名，没登记过就退回文件名（去掉后缀）
-            name: record?.name || String(resume.fileName || resume.key).replace(/\.[^.]+$/, ''),
-            jobId: record?.jobId || resume.jobId || '',
-            // "待登记"不是合法业务状态，只是提示"这条记录还没走过上传接口"
-            status: record?.status || '待登记',
-            lastScore: record?.lastScore ?? null,
-            lastVerdict: record?.lastVerdict || '',
-            fileName: resume.fileName,
-            chunkCount: resume.chunkCount
-          }
-        })
-        if (status) list = list.filter(item => item.status === status)
-        if (!list.length) {
-          return { text: status ? `没有状态为「${status}」的候选人` : '知识库里还没有候选人简历，请先上传简历并标记 candidateId' }
-        }
-        const lines = list.map((item, i) => {
-          const scorePart = item.lastScore == null ? '未评分' : `最近评分 ${item.lastScore}（${item.lastVerdict}）`
-          return `${i + 1}. candidateId=${item.candidateId}｜${item.name}｜岗位=${item.jobId || '未指定'}｜状态=${item.status}｜${scorePart}｜简历：${item.fileName}（${item.chunkCount} 段）`
-        })
-        return { text: `候选人共 ${list.length} 人：\n${lines.join('\n')}` }
-      }
-    }),
-
-    listJobs: tool({
-      description: '列出知识库里的岗位 JD 及其 jobId。需要按岗位评估候选人但不知道 jobId 时先调用它',
-      inputSchema: z.object({}),
-      async execute() {
-        const jobs = await getJobs(userId)
-        if (!jobs.length) return { text: '知识库里还没有岗位 JD，请先上传 JD 并标记 jobId' }
-        const lines = jobs.map((job, i) => `${i + 1}. jobId=${job.key}｜${job.fileName}（${job.chunkCount} 段）`)
-        return { text: `岗位 JD 共 ${jobs.length} 个：\n${lines.join('\n')}` }
-      }
-    }),
-
-    // ---- 招聘场景②：匹配度评估，本项目的业务身份所在 ----
-    // 注意这里只负责"接线"：检索、判定、加总、证据核查全在 score-resume.js。
-    // 拆开的好处是那个文件能脱离 HTTP 与 AG-UI 单独跑评测。
-    scoreResumeAgainstJD: tool({
-      description: `评估某位候选人对某个岗位的匹配度，返回四个维度的分项得分、硬性门槛结论和简历原文依据。
-            用户问"某人和这个岗位匹配吗""能不能约面试""简历符合要求吗"时必须调用。
-            入参必须用真实 id：不知道就先调 listCandidates 取 candidateId、listJobs 取 jobId，绝对不要编造。`,
-      inputSchema: z.object({
-        candidateId: z.string().describe('候选人标识，必须是 listCandidates 返回的 candidateId'),
-        jobId: z.string().describe('岗位标识，必须是 listJobs 返回的 jobId')
-      }),
-      async execute({ candidateId, jobId }) {
-        const result = await scoreResumeAgainstJD({ candidateId, jobId, userId })
-        // 材料缺失是正常分支而不是异常：告诉模型缺什么，它才能引导用户补材料
-        if (!result.ok) return { text: result.text, sources: [] }
-        // 结论写回候选人表——刷新页面后列表里还能看到"这个人上次评了多少分"
-        await recordScore(candidateId, { score: result.score, verdict: result.verdict, jobId }, userId)
-        return {
-          text: result.text,
-          sources: result.sources,
-          // 下面两个字段不进模型上下文（模型只读 text），留给前端做卡片和表格
-          score: result.score,
-          verdict: result.verdict
-        }
-      }
-    })
+    // ---- 场景业务工具：由 scenario-tools 插件注入 ----
+    // 为什么不在这里直接写：业务工具（候选人清单、岗位清单、简历评分）属于场景层，
+    // 和平台底座（多租户、计费、检索、审批）不是一回事。写在这里的话，
+    // 每加一个场景就要改这个近 2900 行的大文件——那是全项目风险最高的地方。
+    // 抽成插件后：新增场景 = 新增一个 scenario-tools/<id>.js，index.js 一行不动。
+    // 插件契约见 scenario-tools/index.js。
   }
 
   // ===== 内网 / 离线环境的工具裁剪 =====
@@ -743,6 +667,27 @@ function createTools(sessionId, userId, hooks = {}) {
   // 不设该变量时行为与改造前逐字节一致（工具照常挂上），所以公网形态零影响。
   if (process.env.WEATHER_ENABLED === '0') {
     delete tools.getWeather
+  }
+
+  // ===== 注入当前场景的业务工具 =====
+  // 插件按当前场景（SCENARIO 环境变量，默认 recruitment）加载，只加载一个。
+  // 为什么要合并而不是替换：通用工具（时间、计算器、渲染图表、规划、记忆、检索附件）
+  // 在任何场景下都要用，业务工具是叠加上去的。
+  // 同名冲突以通用工具为准——这是安全边界：通用工具是底座保证一定可用的，
+  // 场景插件不应该有能力把它顶掉。
+  const scenarioPlugin = loadScenarioPlugin()
+  if (scenarioPlugin) {
+    const ctx = { userId, sessionId, hooks }
+    const bizTools = scenarioPlugin.serverTools(ctx) || {}
+    let added = 0
+    for (const [name, definition] of Object.entries(bizTools)) {
+      if (tools[name]) continue // 同名不覆盖通用工具
+      tools[name] = definition
+      added++
+    }
+    if (added) {
+      console.log(`[scenario] 已加载场景「${scenarioPlugin.label}」业务工具 ${added} 个：${Object.keys(bizTools).join(', ')}`)
+    }
   }
 
   return tools
@@ -793,7 +738,7 @@ const INTERRUPT_PREFIX = 'int_' // interrupt id 由服务端自己生成，用�
  * 都靠这个名字；继续用字符串就得写成 `a || b`，漏掉一处就变成"某个工具绕过了审批直接执行"。
  * 用 Set 之后，加新工具只需要往这里加一行。
  */
-const APPROVAL_TOOL_NAMES = new Set(['deleteSessionFile', 'updateCandidateStatus'])
+const APPROVAL_TOOL_NAMES = new Set(['deleteSessionFile'])
 
 /**
  * 这个工具调用是否需要人工确认。
@@ -801,14 +746,61 @@ const APPROVAL_TOOL_NAMES = new Set(['deleteSessionFile', 'updateCandidateStatus
  * 为什么从"查 Set"升级成函数：MCP 工具是运行时才知道的（配置变了集合就变），
  * 没法在启动时写进静态名单。三处判断（拦截 tool-call、恢复未闭环审批、resume 执行白名单）
  * 必须问同一个入口，否则很容易出现"拦截了但恢复不出来"或"恢复了却绕过了白名单"。
+ *
+ * 场景审批工具（updateCandidateStatus 等）也不在静态名单里：
+ * 它们由 scenario-tools 插件提供，换场景时名字不同，写死就等于把场景焊死在底座。
+ * 问插件要当前生效场景的审批工具名单。
  */
 function needsApproval(toolName) {
   if (!toolName) return false
-  return APPROVAL_TOOL_NAMES.has(toolName) || isMcpApprovalTool(toolName)
+  if (APPROVAL_TOOL_NAMES.has(toolName)) return true
+  if (isMcpApprovalTool(toolName)) return true
+  return getScenarioApprovalToolNames().has(toolName)
+}
+
+/**
+ * 当前场景提供的审批工具名集合。
+ * 插件加载失败时返回空集合——宁可少拦也不能误拦（拦错了会卡住正常对话）。
+ * @returns {Set<string>}
+ */
+function getScenarioApprovalToolNames() {
+  const plugin = loadScenarioPlugin()
+  if (!plugin || typeof plugin.approvalTools !== 'function') return new Set()
+  try {
+    return new Set(Object.keys(plugin.approvalTools({ userId: '', sessionId: '' }) || {}))
+  } catch {
+    return new Set()
+  }
+}
+
+/**
+ * 挂载当前场景提供的 HTTP 路由。
+ *
+ * 为什么需要：候选人和岗位这类数据接口返回的字段是业务概念（candidateId/status/lastScore），
+ * 写死在底座路由里就等于底座必须知道每个场景。插件返回路由定义，底座只负责挂载。
+ *
+ * 挂载时机在 authRouter 之后，所以插件路由和底座路由享受同样的鉴权中间件。
+ * @param {{userId?: string}} [ctx]
+ */
+function registerScenarioRoutes(ctx = {}) {
+  const plugin = loadScenarioPlugin()
+  if (!plugin || typeof plugin.routes !== 'function') return
+  let routeList = []
+  try {
+    routeList = plugin.routes({ userId: ctx.userId || '', sessionId: ctx.sessionId || '' }) || []
+  } catch (err) {
+    console.error(`[scenario] 插件 ${plugin.id} 路由注册失败：`, err.message)
+    return
+  }
+  for (const route of routeList) {
+    if (!route?.path || typeof route.handler !== 'function') continue
+    app.get(route.path, route.handler)
+    console.log(`[scenario] 已挂载场景路由 ${route.path}`)
+  }
 }
 
 function createApprovalTools() {
-  return {
+  const tools = {
     deleteSessionFile: tool({
       // 描述里"只有在用户明确要求删除附件时才调用"是第二道闸：
       // 第一道是 interrupt（执行前必暂停），这一道降低误触发概率——删除不可恢复，值得写死。
@@ -818,20 +810,22 @@ function createApprovalTools() {
         // 到 resume 阶段按名字精确匹配时会找不到文件。
         fileName: z.string().describe('要删除的附件文件名，必须是附件清单里出现的完整文件名')
       })
-    }),
-
-    updateCandidateStatus: tool({
-      // 改状态有副作用且要通知别人（约面、淘汰），所以和一键删除一样走审批。
-      // 描述里写清"只在用户明确要求改状态时调用"，避免模型在评分之后自作主张把状态推成"待面试"。
-      description: `修改候选人的招聘状态。可选状态：${CANDIDATE_STATUS.join(' / ')}。
-            调用后会暂停并等待用户确认；只有在用户明确要求变更某人状态时才调用，评分本身不要顺手改状态。`,
-      inputSchema: z.object({
-        candidateId: z.string().describe('候选人标识，必须是 listCandidates 返回的 candidateId'),
-        status: z.enum(CANDIDATE_STATUS).describe('目标状态，只能从给定枚举里选'),
-        reason: z.string().optional().describe('变更原因，一句话说明，会展示在确认框里')
-      })
     })
   }
+
+  // 场景审批工具由插件注入（如招聘场景的 updateCandidateStatus）。
+  // 为什么要插件化：审批链路有三处耦合——工具定义、是否需要审批的判断、resume 时的执行逻辑。
+  // 三处都写死场景名，就等于底座必须知道每个场景的业务。
+  const plugin = loadScenarioPlugin()
+  if (plugin && typeof plugin.approvalTools === 'function') {
+    const bizApprovals = plugin.approvalTools({ userId: '', sessionId: '' }) || {}
+    for (const [name, definition] of Object.entries(bizApprovals)) {
+      if (tools[name]) continue // 同名不覆盖底座工具
+      tools[name] = definition
+    }
+  }
+
+  return tools
 }
 
 /**
@@ -865,9 +859,12 @@ function approvalMessage({ toolName, input }) {
   if (toolName === 'deleteSessionFile') {
     return `即将删除附件「${input?.fileName || ''}」，删除后不可恢复，是否允许？`
   }
-  if (toolName === 'updateCandidateStatus') {
-    const reason = input?.reason ? `\n原因：${input.reason}` : ''
-    return `即将把候选人「${input?.candidateId || ''}」的状态改为「${input?.status || ''}」。${reason}\n是否允许？`
+  // 场景审批文案由插件提供（招聘场景的候选人状态变更、合同场景的审查结论确认等）。
+  // 底座不该知道每个场景的业务措辞。
+  const scenarioPlugin = loadScenarioPlugin()
+  if (scenarioPlugin && typeof scenarioPlugin.approvalMessage === 'function') {
+    const msg = scenarioPlugin.approvalMessage(input)
+    if (msg) return msg
   }
   if (toolName.startsWith('mcp__')) {
     // MCP 工具的入参结构是外部定义的，没法像上面两个那样写死一句话；
@@ -989,22 +986,22 @@ async function executeApprovalTool(toolName, input, sessionId, userId, ctx = {})
     return msg
   }
 
-  // updateCandidateStatus：真正的写库动作在 candidates-store.js，这里只负责把结果翻译成一句人话
-  // userId 必须透传：审批链路也不能改到别人名下的候选人
-  const candidateId = String(input?.candidateId || '').trim()
-  const result = await updateCandidateStatus(candidateId, input?.status, userId)
-  if (!result.ok) {
-    const msg = `状态修改失败：${result.error}`
-    audit(candidateId, false, msg)
-    return msg
+  // 场景审批工具的执行：交给插件。
+  // 为什么走插件而不是在底座写 if/else：审批动作是业务语义（改候选人状态、改合同审批结论），
+  // 底座不该知道有哪些场景。每个插件自己实现 executeApproval，返回一句话给用户看。
+  const plugin = loadScenarioPlugin()
+  if (plugin && typeof plugin.executeApproval === 'function') {
+    const bizNames = getScenarioApprovalToolNames()
+    if (bizNames.has(toolName)) {
+      const result = await plugin.executeApproval({ toolName, input, userId, sessionId })
+      const msg = typeof result === 'string' ? result : (result?.message || '')
+      audit(String(input?.[Object.keys(input || {})[0]] || ''), result?.ok !== false, msg)
+      return msg
+    }
   }
-  if (result.unchanged) {
-    const msg = `候选人「${candidateId}」的状态已经是「${result.record.status}」，未做修改`
-    audit(candidateId, true, msg)
-    return msg
-  }
-  const msg = `已将候选人「${candidateId}」的状态从「${result.from}」改为「${result.record.status}」`
-  audit(candidateId, true, msg)
+
+  const msg = `不支持的审批操作：${toolName}`
+  audit('', false, msg)
   return msg
 }
 
@@ -1856,8 +1853,10 @@ const uploadSessionFile = (req, res, next) => {
 // 解析 → 切块 → 覆盖同名旧片段 → 入库，全部在服务端一次完成。
 // 为什么不再有 /api/embedding-add：那个端点接收前端传来的 chunks 直接入库，等于绕过了文件解析，
 // 任何人都能往知识库写任意文本（语料投毒，且能覆盖同名文档）；切块结果还要在网络上白跑两趟。
-// 业务标签白名单：只认这几类，前端传别的值一律丢弃，避免脏值进 metadata 后过滤失效
-const DOC_TYPES = ['resume', 'jd', 'policy', 'other']
+// 业务标签白名单：只认这几类，前端传别的值一律丢弃，避免脏值进 metadata 后过滤失效。
+// 取所有场景的并集（而不是当前场景的）：老调用方传的 'resume' 在切到别的场景后仍要能传，
+// 否则历史数据管理界面会坏掉。当前场景自己的校验规则见 scenario-registry.js。
+const DOC_TYPES = require('./scenario-registry').getAllDocTypes()
 
 /**
  * 安静地删掉落盘文件。
@@ -1916,14 +1915,22 @@ async function resolveDocName(fileName, biz) {
  * 抽出来的原因：批量上传要和单文件走完全一致的解析/脱敏/切块/同名/删旧插新逻辑，
  * 复制一份代码迟早会在某次改动里漏掉一处，导致两种上传方式结果不一致。
  */
-async function ingestOneDocument({ filePath, uploadName, docType, jobId, candidateId, userId }) {
+async function ingestOneDocument({ filePath, uploadName, docType, userId, ...bizTags }) {
   const ext = path.extname(uploadName).toLowerCase()
   const rawText = await extractFileText(filePath, ext)
   const chunks = splitTextIntoChunks(rawText, 800, 150)
   if (!chunks.length) throw new Error('未能从文件中解析出文本')
 
   // P2：同一文件所有 chunk 共用一个稳定 id，删除时按它精确匹配，不再依赖「文件名全局唯一」
-  const biz = { docType, jobId, candidateId, userId, fileId: randomUUID() }
+  const biz = { docType, userId, fileId: randomUUID() }
+  // 业务 id 字段（jobId/candidateId 或 contractId/clauseId…）按当前场景从入参取，
+  // 不写死字段名——写死就意味着换场景要改底座。
+  // bizFields 来自场景注册表，bizTags 是本次上传解析出来的全部业务标签。
+  for (const field of require('./scenario-registry').getBizFieldWhitelist()) {
+    if (field === 'userId') continue
+    const value = bizTags[field]
+    if (value !== undefined && value !== null && value !== '') biz[field] = value
+  }
   // 同名不同候选人时改名，避免 deleteDocument 把别人的简历删掉
   const fileName = await resolveDocName(uploadName, biz)
   const renamed = fileName !== uploadName
@@ -1932,9 +1939,15 @@ async function ingestOneDocument({ filePath, uploadName, docType, jobId, candida
   const removed = await deleteDocument(fileName, userId)
   await batchInsertEmbedding(chunks, fileName, biz)
 
-  // 简历入库即登记候选人：listCandidates / updateCandidateStatus 都以这张表为准
-  if (docType === 'resume') {
-    await upsertCandidate({ candidateId, fileName, jobId, userId })
+  // 场景钩子：某些文档类型入库后要做业务登记（如招聘场景的「简历入库即登记候选人」）。
+  // 为什么交给插件：底座不该知道"简历"这个概念——换个场景，入库后登记什么完全不同。
+  const plugin = loadScenarioPlugin()
+  if (plugin && typeof plugin.onDocumentIngested === 'function') {
+    try {
+      await plugin.onDocumentIngested({ docType, fileName, biz, userId })
+    } catch (err) {
+      console.error(`[scenario] 插件 ${plugin.id} 入库钩子失败：`, err.message)
+    }
   }
 
   return {
@@ -1943,20 +1956,19 @@ async function ingestOneDocument({ filePath, uploadName, docType, jobId, candida
     chunkCount: chunks.length,
     removed,
     docType,
-    jobId,
-    candidateId,
+    // 业务标签原样回传：前端要靠它把"这份文件属于谁"显示出来。
+    // 不写死 jobId/candidateId——返回当前场景实际写入的那些字段。
+    ...biz,
     msg: `成功入库${chunks.length}个文本块${removed ? `，已覆盖旧片段${removed}个` : ''}${renamed ? `，同名文件已另存为「${fileName}」` : ''}`
   }
 }
 
 // 从 FormData 普通字段解析并校验业务标签；不合法直接抛错（含中文提示，前端可直接显示）
 function parseDocBiz(body) {
-  const docType = DOC_TYPES.includes(body?.docType) ? body.docType : undefined
-  const jobId = String(body?.jobId || '').trim() || undefined
-  const candidateId = String(body?.candidateId || '').trim() || undefined
-  if (docType === 'resume' && !candidateId) throw new Error('简历必须带 candidateId（候选人标识）')
-  if (docType === 'jd' && !jobId) throw new Error('岗位 JD 必须带 jobId（岗位标识）')
-  return { docType, jobId, candidateId }
+  // 校验规则来自场景注册表（当前场景允许哪些 docType、哪类文档必须带哪个业务 id）。
+  // 换场景不用改这里——招聘场景要求「简历带 candidateId、JD 带 jobId」，
+  // 合同场景要求「合同带 contractId」，规则都在 scenario-registry.js 的场景定义里。
+  return require('./scenario-registry').parseScenarioBiz(body)
 }
 
 app.post('/api/upload-doc', upload.single('file'), async (req, res) => {
@@ -2634,48 +2646,11 @@ app.get('/api/admin/usage', requireAuth, requireAdmin, (req, res) => {
 // 候选人列表：前端候选人表格的数据源
 // 与 listCandidates 工具读的是同一份数据，但两个出口的用途不同——
 //   工具 → 拼成一段文案给模型读；这里 → 结构化字段给表格渲染和筛选
-app.get('/api/candidates', async (req, res) => {
-  try {
-    // 两路都圈定在当前用户的可见范围：自己的 + 鉴权前的无主旧数据
-    const [resumes, records] = await Promise.all([
-      getCandidates(req.user.userId),
-      listCandidateRecords({ userId: req.user.userId })
-    ])
-    const byId = new Map(records.map(item => [item.candidateId, item]))
-    let data = resumes.map(resume => {
-      const record = byId.get(resume.key)
-      return {
-        candidateId: resume.key,
-        name: record?.name || String(resume.fileName || resume.key).replace(/\.[^.]+$/, ''),
-        jobId: record?.jobId || resume.jobId || '',
-        status: record?.status || '待登记',
-        lastScore: record?.lastScore ?? null,
-        lastVerdict: record?.lastVerdict || '',
-        fileName: resume.fileName,
-        chunkCount: resume.chunkCount,
-        updatedAt: record?.updatedAt || resume.createdAt
-      }
-    })
-    // 筛选放服务端：前端拿到全量再 filter 也能做，但将来接分页时接口形状就得改
-    const { jobId, status } = req.query
-    if (jobId) data = data.filter(item => item.jobId === jobId)
-    if (status) data = data.filter(item => item.status === status)
-    res.json({ ok: true, data, statuses: CANDIDATE_STATUS })
-  } catch (err) {
-    console.error('获取候选人列表失败', err)
-    res.status(500).json({ error: err.message })
-  }
-})
-// 岗位列表：JD 的 jobId 只有服务端知道，前端做下拉框要它
-app.get('/api/jobs', async (req, res) => {
-  try {
-    const jobs = await getJobs(req.user.userId)
-    res.json({ ok: true, data: jobs.map(job => ({ jobId: job.key, fileName: job.fileName, chunkCount: job.chunkCount })) })
-  } catch (err) {
-    console.error('获取岗位列表失败', err)
-    res.status(500).json({ error: err.message })
-  }
-})
+// 场景相关的结构化数据接口（候选人列表、岗位列表）由 scenario-tools 插件提供。
+// 为什么不再写死在底座：/api/candidates 返回的字段（candidateId/status/lastScore）是招聘的业务概念，
+// 底座路由一旦写死这些字段名，换场景就得改底座——而 index.js 是全项目最大的文件，改它风险最高。
+// 插件返回路由处理器，底座只负责挂载和鉴权，中间件顺序完全不变。
+registerScenarioRoutes()
 // ========== 会话级临时附件：只服务本次对话，不写入知识库 ==========
 // 文档：解析文本并生成向量；图片：保存 base64，随消息交给视觉模型
 app.post('/api/session-files/upload', uploadSessionFile, async (req, res) => {
@@ -2801,6 +2776,10 @@ const server = app.listen(PORT, () => { // 启动 HTTP 服务并监听端口
   // 离线体检：启动时就明确当前检索模式，避免"上线后第一次检索才发现没模型"的现场排障。
   // 这是三层方案的第③层——自检结果同时进 /api/health 的 retrievalMode 字段。
   log.info('[embedding] 检索模式：' + require('./rag-vector').describeEmbeddingMode())
+  // 当前生效的业务场景：私有化交付时不同客户装的是不同场景，日志里这行能直接
+  // 确认这台机器到底跑的是招聘还是合同——配错场景时不用翻配置文件。
+  const scenarioInfo = describeScenario()
+  log.info(`[scenario] 生效场景：${scenarioInfo.label}（${scenarioInfo.id}），业务字段：${scenarioInfo.bizFields.join(' / ')}`)
   // 可选预热：embedding 模型首次加载要下载几百 MB，让第一个用户等太久。
   // 默认关（省内存），云上设 WARMUP_EMBEDDING=1 才在后台预热，且不阻塞健康检查。
   //

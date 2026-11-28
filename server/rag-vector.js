@@ -19,6 +19,11 @@ const EMBEDDING_MODEL = process.env.EMBEDDING_MODEL || 'Xenova/bge-small-zh-v1.5
 // ① 索引是运行时状态，重建容器不能丢；
 // ② 模型首次要下载几百 MB，放进卷后重新部署不必重下（否则冷启动会顶爆健康检查超时）。
 const { PATHS } = require('./paths');
+const {
+  getScenario,
+  getBizFieldWhitelist,
+  describeScenario
+} = require('./scenario-registry'); // 场景注册表：业务字段名由场景决定，不写死在底座
 // 本机不设 cacheDir（沿用 ~/.cache 里已下载的模型），云上才把缓存放进卷避免每次部署重下
 if (process.env.TRANSFORMERS_CACHE || PATHS.MODEL_CACHE_DIR) {
   env.cacheDir = process.env.TRANSFORMERS_CACHE || PATHS.MODEL_CACHE_DIR;
@@ -114,18 +119,22 @@ async function getEmbeddings(texts) {
  * 批量将chunk数组向量化，插入向量库
  * @param {string[]} chunks 文本片段数组
  * @param {string} fileName 文档名称（元数据）
- * @param {{docType?: string, jobId?: string, candidateId?: string, userId?: string, fileId?: string}} meta 业务标签，可选
+ * @param {object} meta 业务标签，可选。字段名由当前场景决定（见 scenario-registry.js）：
+ *        招聘场景是 { docType, jobId, candidateId, userId }，
+ *        合同场景是 { docType, contractId, clauseId, userId }。
+ *        这里不再写死字段名——写死就意味着换场景要改底座。
  */
 async function batchInsertEmbedding(chunks, fileName, meta = {}) {
   const vectors = await getEmbeddings(chunks)
-  // 白名单：只接收业务字段，防止调用方传 content 把正文覆盖掉
-  // userId 是数据隔离的锚点：写入后，检索/列表/删除都按它圈定可见范围
-  const biz = {
-    docType: meta.docType,
-    jobId: meta.jobId,
-    candidateId: meta.candidateId,
-    userId: meta.userId
+  // 白名单：只接收业务字段，防止调用方传 content 把正文覆盖掉。
+  // 字段清单来自场景注册表（当前场景的 bizFields + 固定的 userId）。
+  // userId 是数据隔离的锚点：写入后，检索/列表/删除都按它圈定可见范围，任何场景都不能去掉。
+  const biz = { docType: meta.docType }
+  for (const field of getBizFieldWhitelist()) {
+    if (field === 'userId') continue // userId 单独处理，见下
+    biz[field] = meta[field]
   }
+  biz.userId = meta.userId
   // fileId：P2「产品化」新增的文档唯一标识，由调用方（上传接口）生成并原样回给前端，
   // 之后前端按它删除，不再靠 fileName——两个用户传同名文件时也不会互相误删。
   // 没传就回落到 fileName，保证旧调用方与历史数据（本来就没有 fileId）行为不变。
@@ -510,11 +519,12 @@ async function getDocuments(userId) {
 }
 
 /**
- * 按业务字段聚合成清单（候选人 / 岗位）
- * 抽成一个函数是因为两者逻辑完全一样，只是聚合键不同；复制两遍将来改字段要改两处。
- * @param {'candidateId'|'jobId'} field 聚合键
+ * 按业务字段聚合成清单（候选人 / 岗位 / 合同 …）
+ * 抽成一个函数是因为各场景逻辑完全一样，只是聚合键不同；复制多遍将来改字段要改多处。
+ * @param {string} field 聚合键（当前场景的 entityField / referenceField）
  * @param {(meta: object) => boolean} [predicate] 额外筛选，用于"统计岗位时排除简历片段"
- * @returns {Promise<Array<{key: string, fileName: string, chunkCount: number, createdAt: number, jobId?: string, candidateId?: string}>>}
+ * @param {string} [userId] 数据隔离：只聚合当前用户可见的片段
+ * @returns {Promise<Array<{key: string, fileName: string, chunkCount: number, createdAt: number}>>}
  */
 async function groupByBizField(field, predicate, userId) {
   const items = await index.listItems()
@@ -528,7 +538,14 @@ async function groupByBizField(field, predicate, userId) {
     if (!key) continue
     if (predicate && !predicate(meta)) continue
     if (!map.has(key)) {
-      map.set(key, { key, fileName: meta.fileName, chunkCount: 0, createdAt: 0, jobId: meta.jobId, candidateId: meta.candidateId })
+      // 附加字段也从场景注册表取：招聘场景带出 jobId/candidateId，
+      // 合同场景带出 contractId/clauseId。写死字段名就等于把场景焊死在底座上。
+      const extra = {}
+      for (const f of getBizFieldWhitelist()) {
+        if (f === field) continue
+        extra[f] = meta[f]
+      }
+      map.set(key, { key, fileName: meta.fileName, chunkCount: 0, createdAt: 0, docType: meta.docType, ...extra })
     }
     const entry = map.get(key)
     entry.chunkCount += 1
@@ -537,18 +554,41 @@ async function groupByBizField(field, predicate, userId) {
   return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt)
 }
 
-/** 候选人清单：只统计带 candidateId 的片段（简历入库强制带 candidateId，所以这里天然只有简历） */
-async function getCandidates(userId) {
-  return await groupByBizField('candidateId', undefined, userId)
+/**
+ * 主实体清单（候选人 / 合同 …）：按当前场景的 entityField 聚合。
+ * 只统计带该字段的片段——该类文档入库时强制带业务 id，所以这里天然只有主实体。
+ * @param {string} [userId] 数据隔离
+ * @returns {Promise<Array<object>>}
+ */
+async function getEntities(userId) {
+  const s = getScenario()
+  return await groupByBizField(s.entityField, undefined, userId)
 }
 
 /**
- * 岗位清单：按 jobId 聚合，排除简历类片段
- * 为什么要排除：简历也可以标 jobId（表示"投的是这个岗"），如果一并计入，
- * 一个岗位的"片段数"里会混进几十段简历正文，看的人会误以为 JD 很长。
+ * 对照物清单（岗位 JD / 合同标准 …）：按 referenceField 聚合，排除主实体类片段。
+ * 为什么要排除：主实体也可以标对照物 id（比如简历标了投的岗位），
+ * 如果一并计入，一个对照物的"片段数"里会混进几十段正文，看的人会误以为它很长。
+ * @param {string} [userId] 数据隔离
+ * @returns {Promise<Array<object>>}
  */
+async function getReferences(userId) {
+  const s = getScenario()
+  return await groupByBizField(
+    s.referenceField,
+    meta => meta.docType !== s.entityDocType,
+    userId
+  )
+}
+
+/** 候选人清单（招聘场景专用别名，保留是为了不改动既有调用方） */
+async function getCandidates(userId) {
+  return await getEntities(userId)
+}
+
+/** 岗位清单（招聘场景专用别名） */
 async function getJobs(userId) {
-  return await groupByBizField('jobId', meta => meta.docType !== 'resume', userId)
+  return await getReferences(userId)
 }
 
 /**
@@ -661,8 +701,11 @@ module.exports = {
   getAllItems,
   getDocuments,
   getDocumentContext, // 引用定位：取片段前后邻域
-  getCandidates, // 候选人清单：按 metadata.candidateId 聚合
-  getJobs, // 岗位清单：按 metadata.jobId 聚合
+  getCandidates, // 主实体清单（当前场景的 entityField 聚合；招聘场景即候选人）
+  getJobs, // 对照物清单（当前场景的 referenceField 聚合；招聘场景即岗位 JD）
+  getEntities, // 通用版：按场景 entityField 聚合
+  getReferences, // 通用版：按场景 referenceField 聚合
+  describeScenario, // 当前场景概况（供健康检查展示）
   deleteDocument,
   deleteDocumentByFileId, // P2：按 metadata.fileId 精确删除（老条目回落 fileName 匹配）
   clearVectorIndex,
