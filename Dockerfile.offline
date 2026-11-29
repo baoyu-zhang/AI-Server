@@ -69,7 +69,9 @@ ENV TRANSFORMERS_CACHE=/app/model-cache \
     LOG_TO_FILE=0
 
 # 后端依赖：同样先拷清单再 npm ci，利用层缓存
-COPY server/package.json server/package-lock.json ./
+# .npmrc 必须先于 npm ci 进来：sharp 的预编译二进制托管在 GitHub Releases，
+# 国内构建机直连经常超时，没有这份镜像配置 npm ci 会在这里失败（演练实锤）。
+COPY server/package.json server/package-lock.json server/.npmrc ./
 RUN npm ci --omit=dev --no-audit --no-fund
 COPY server/ ./
 

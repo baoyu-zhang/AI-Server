@@ -16,7 +16,15 @@
  */
 const db = require('./db')
 
-/** 一轮 run 结束后记一条用量。字段缺失（如部分 provider 不报 usage）时按 0 落库 */
+/**
+ * 一轮 run 结束后记一条用量。字段缺失（如部分 provider 不报 usage）时按 0 落库。
+ *
+ * 为什么是 UPSERT 而不是裸 INSERT：saveRun（thread_runs）对 runId 做 UPSERT，
+ * 同一 run 重放只留一条快照；裸 INSERT 的话，interrupt 后 resume、客户端重试
+ * 都会让 finally 里的 saveUsage 再跑一次，token 落两条——配额 SUM 翻倍、账单翻倍
+ * （实测：同 runId 写两次，配额从 1500 变 3000）。run_id 上有唯一索引兜底
+ * （db.js 迁移 v7，历史重复行已清理），这里 ON CONFLICT 覆盖更新，语义与 saveRun 对齐。
+ */
 function saveUsage({ threadId, runId, userId, model, usage, steps }) {
   if (!threadId || !runId || !userId || !model) return
   const inputTokens = Number(usage?.inputTokens) || 0
@@ -24,6 +32,15 @@ function saveUsage({ threadId, runId, userId, model, usage, steps }) {
   db.prepare(`
     INSERT INTO model_usage (thread_id, run_id, user_id, model, input_tokens, output_tokens, total_tokens, steps, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(run_id) DO UPDATE SET
+      thread_id = excluded.thread_id,
+      user_id = excluded.user_id,
+      model = excluded.model,
+      input_tokens = excluded.input_tokens,
+      output_tokens = excluded.output_tokens,
+      total_tokens = excluded.total_tokens,
+      steps = excluded.steps,
+      created_at = excluded.created_at
   `).run(threadId, runId, userId, model, inputTokens, outputTokens,
     Number(usage?.totalTokens) || inputTokens + outputTokens,
     Math.max(1, Number(steps) || 1), Date.now())

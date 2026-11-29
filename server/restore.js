@@ -304,21 +304,44 @@ function listRestorable() {
 
 /**
  * 用 srcFull 原子替换 targetFull（覆盖目标库）。
- * ① 先删 WAL/SHM：WAL 模式的库光换主文件不够，旧 -wal 里「比备份更新」的事务会被
- *    重放进新库，恢复等于没做（命令清单 §5.1 踩过这个坑）。
- * ② 先复制到同目录临时文件再 rename：rename 是原子替换，已打开的旧 fd 仍指向旧 inode，
- *    不会出现「文件被截断写一半」的中间态被别的连接读到。
+ *
+ * ===== 操作顺序是安全的命门 =====
+ * 旧实现是「先删 WAL/SHM → 再拷贝 → 再 rename」：拷贝一旦失败（磁盘满、权限、
+ * 源文件损坏），目标库的 -wal 已经没了——WAL 里比主文件更新的事务直接蒸发，
+ * 而且这条失败路径不在任何 catch 里，回滚根本不会触发。实测确认这是真实丢失窗口。
+ * 现在顺序反过来：
+ * ① 先拷贝到同目录临时文件（同文件系统保证 rename 原子）；
+ * ② 体检副本（integrity_check + 关键表）：副本坏了在这里抛错，目标纹丝未动；
+ * ③ 原子 rename 覆盖目标（已打开的旧 fd 仍指向旧 inode，不会读到写一半的中间态）；
+ * ④ 最后才删 WAL/SHM——WAL 里「比备份更新」的事务必须清掉，否则会被 SQLite
+ *    重放进新库，恢复等于没做（命令清单 §5.1 踩过的坑）。
+ * 失败异常带 phase 标记：'copy' = 目标未动（调用方无需回滚），
+ * 'cleanup' = 目标已替换（调用方必须回滚）。
  */
 function replaceWith(targetFull, srcFull) {
   fs.mkdirSync(path.dirname(targetFull), { recursive: true })  // 目标目录不存在就建（演练落在 /tmp，正式库目录 db.js 已建）
-  fs.rmSync(targetFull + '-wal', { force: true })             // force:true：文件不存在也不报错
-  fs.rmSync(targetFull + '-shm', { force: true })
   const tmp = `${targetFull}.restore-tmp-${process.pid}`      // 同目录临时文件，保证 rename 在同一文件系统内
   try {
     fs.copyFileSync(srcFull, tmp)                             // 先把备份完整拷成临时文件
+    const check = inspectDb(tmp)                              // 覆盖前先验副本：坏了绝不碰目标
+    if (!check.ok) {
+      const err = new Error(`备份副本体检未通过：${check.error}`)
+      err.phase = 'copy'
+      throw err
+    }
     fs.renameSync(tmp, targetFull)                            // 再原子改名覆盖目标
   } finally {
     fs.rmSync(tmp, { force: true })                           // 无论成败都清掉临时文件，不留垃圾
+  }
+  try {
+    fs.rmSync(targetFull + '-wal', { force: true })           // force:true：文件不存在也不报错
+    fs.rmSync(targetFull + '-shm', { force: true })
+  } catch (err) {
+    // 目标已替换但 WAL 清理失败：主文件是好的，但留着旧 WAL 有重放风险，
+    // 标记 phase 让调用方走回滚，绝不带病上岗
+    const err2 = new Error(`WAL 清理失败：${err?.message || err}`)
+    err2.phase = 'cleanup'
+    throw err2
   }
 }
 
@@ -383,10 +406,18 @@ function restoreBackup(fileName, options = {}) {
   if (isOfficial) {
     try { db.close() } catch (err) { log.warn('[restore] 关闭本进程数据库连接失败', { error: err?.message }) }
   }
-  replaceWith(resolvedTarget, backupFull)                // 删旧 WAL/SHM + 原子替换成备份内容
-
-  // ⑥ 覆盖后验尸：用独立只读连接确认新目标库 integrity ok 且关键表在
-  const after = inspectDb(resolvedTarget)
+  // 覆盖动作必须 try/catch 包住：replaceWith 抛错（副本体检未通过 / WAL 清理失败）
+  // 以前会直接冒出去，既不验尸也不回滚。phase==='copy' 表示目标纹丝未动，无需回滚。
+  let after
+  let targetTouched = true
+  try {
+    replaceWith(resolvedTarget, backupFull)
+    after = inspectDb(resolvedTarget)                    // 覆盖后验尸：新目标库 integrity ok 且关键表在
+  } catch (err) {
+    after = { ok: false, error: err?.message || String(err) }
+    targetTouched = err.phase !== 'copy'
+    log.error('[restore] 覆盖目标库失败', { target: resolvedTarget, phase: err.phase || 'unknown', error: after.error })
+  }
   if (after.ok) {
     // ===== 整卷恢复的最后一步：还原数据目录 =====
     // 只在「覆盖正式库」时做。演练的目标是 /tmp 里的临时库，正式数据从头到尾没动，
@@ -418,11 +449,31 @@ function restoreBackup(fileName, options = {}) {
     }
   }
 
-  // ⑦ 验尸没过 → 回滚，绝不留一个坏库
+  // ⑦ 验尸没过 → 分两种情况处理，绝不留一个坏库
   if (isOfficial) {
-    // 正式库：把第 ④ 步那份 pre-restore 还原回去（同样走原子替换 + 清 WAL），再体检一次
-    replaceWith(resolvedTarget, preRestoreFile)
-    const rolled = inspectDb(resolvedTarget)
+    if (!targetTouched) {
+      // 覆盖在「碰目标之前」就失败了：正式库完好（连 WAL 都还在），不需要也不应该
+      // 用 pre-restore 快照去覆盖它——快照比现场还旧，覆盖反而回退数据。
+      log.error('[restore] 恢复失败但正式库未被改动', { file: safe, error: after.error })
+      return {
+        ok: false,
+        error: `恢复失败（目标未被改动）：${after.error}`,
+        target: resolvedTarget,
+        official: true,
+        preRestoreFile,
+        rolledBack: false,
+        targetIntact: true
+      }
+    }
+    // 目标已被替换：把第 ④ 步那份 pre-restore 还原回去（同样走原子替换 + 清 WAL），再体检一次。
+    // 回滚本身也可能失败，必须接住并如实上报 rollbackOk，让运维知道要人工拿 preRestoreFile。
+    let rolled = { ok: false, error: '未执行回滚' }
+    try {
+      replaceWith(resolvedTarget, preRestoreFile)
+      rolled = inspectDb(resolvedTarget)
+    } catch (err) {
+      rolled = { ok: false, error: err?.message || String(err) }
+    }
     log.error('[restore] 恢复后校验未通过，已回滚正式库', { file: safe, error: after.error, rollbackOk: rolled.ok })
     return {
       ok: false,
@@ -514,4 +565,6 @@ if (require.main === module) {
   process.exit(code)                 // 显式退出：把 0/1 交给上层脚本（verify-all.sh / db.mjs）
 }
 
-module.exports = { listRestorable, restoreBackup, verifyBackup, isFullArchive }
+// replaceWith 也导出：它是「动库前的最后一道关」，回归测试要直接验证
+// 「拷贝失败目标纹丝不动、WAL 不丢」这条语义（test-p1-fixes.cjs）。
+module.exports = { listRestorable, restoreBackup, verifyBackup, isFullArchive, replaceWith, inspectDb }

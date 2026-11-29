@@ -38,6 +38,7 @@ const path = require('node:path')
 const { execFileSync } = require('node:child_process')
 const db = require('./db')
 const { log } = require('./logger')
+const { getPersistenceFiles } = require('./scenario-registry')
 
 // 与 db.js 必须用同一个 DB_FILE：备份是 VACUUM INTO 这个文件，指错了会备到空库。
 const { PATHS } = require('./paths')
@@ -61,10 +62,13 @@ const INCLUDE_DIRS = (process.env.BACKUP_INCLUDE_DIRS || 'images,uploads,vector-
 // 整卷快照根目录下的关键文件，必须单独带上（都不在任何子目录里）：
 //   tenants.json   不带 → 恢复后所有租户「看起来没注册」，请求全部落到默认库——静默串号；
 //   .tenant-secret 不带 → 所有租户自带 Key（BYOK）解不开，静默回落平台 Key 计费；
-//   candidates.json 不带 → 招聘场景的候选人状态/评分全丢（它是独立 JSON 文件，不在 SQLite 里）；
 //   .image-secret  不带 → 历史图片的签名 URL 全部失效（签名密钥变了）。
-// 导出给 restore.js 复用，避免两边清单漂移——这次漏包两个文件就是两边各写一份造成的。
-const FULL_ROOT_FILES = ['tenants.json', '.tenant-secret', 'candidates.json', '.image-secret']
+// 业务数据的 JSON（candidates.json / contracts.json / orders.json……）**不在**这里手写：
+// 它们由 scenario-registry.getPersistenceFiles() 按场景定义导出（单一事实来源）。
+// 手写清单的代价实测过：第三个场景（订单）上线时 contracts.json/orders.json
+// 两份业务数据静默漏出备份，恢复即丢。新增底座级根文件才改这里。
+const BASE_ROOT_FILES = ['tenants.json', '.tenant-secret', '.image-secret']
+const FULL_ROOT_FILES = [...BASE_ROOT_FILES, ...getPersistenceFiles()]
 
 const pad = n => String(n).padStart(2, '0')
 

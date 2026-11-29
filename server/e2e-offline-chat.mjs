@@ -132,12 +132,15 @@ async function main() {
       cwd: process.cwd(),
       env: {
         ...process.env,
-        APP_DATA_DIR: DATA_DIR,
+        // E2E_DATA_DIR / NODE_ENV 可从父进程透传：宿主机演练要用「镜像同款」的
+        // NODE_ENV=production（启用 security.js 自检）与独立数据目录。
+        // 不传时保持原有默认值，历史行为不变。
+        APP_DATA_DIR: process.env.E2E_DATA_DIR || DATA_DIR,
         PORT: String(PORT),
         DEEPSEEK_BASE_URL: gwURL,
         DEEPSEEK_API_KEY: 'sk-fake-internal-key',
         WEATHER_ENABLED: '0',
-        NODE_ENV: 'development',
+        NODE_ENV: process.env.NODE_ENV || 'development',
         BASE_URL: SELF_BASE
       },
       stdio: ['ignore', 'pipe', 'pipe']

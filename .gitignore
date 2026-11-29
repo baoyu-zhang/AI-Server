@@ -36,3 +36,4 @@ server/memory-index/index.json
 
 # 本地生成的备份 / 接线说明 / 复盘中间产物（不进 GitHub）
 output/
+model-cache/

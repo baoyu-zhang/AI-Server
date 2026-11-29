@@ -37,6 +37,8 @@
  *   3  users.quota_daily      —— 用户级每日 Token 配额
  *   4  users.disabled         —— P2「产品化」账号停用开关
  *   5  session_files 表       —— 第一阶段「能装」：会话附件不再只活在内存里
+ *   6  user_memory 扩展       —— 记忆软取代 / 重要性 / 衰减 / 分类
+ *   7  model_usage.run_id 唯一 —— 同 run 重放不再重复计费（先清历史重复再建索引）
  */
 const { DatabaseSync } = require('node:sqlite')
 const path = require('node:path')
@@ -183,7 +185,7 @@ CREATE INDEX IF NOT EXISTS idx_webhooks_user ON webhooks(user_id);
 // 遇到已经存在的列就会报 duplicate column。探测一次即可兼容所有历史库，
 // 这是「版本化」与「幂等」两道保险叠加，不是冗余。
 // ===========================================================================
-const SCHEMA_VERSION = 6
+const SCHEMA_VERSION = 7
 
 /**
  * 列不存在才执行 DDL。
@@ -328,6 +330,29 @@ const MIGRATIONS = [
       }
       // 支撑两条高频查询：只取有效记忆（superseded_by IS NULL）、按用户+时间排序
       targetDb.exec('CREATE INDEX IF NOT EXISTS idx_memory_active ON user_memory(user_id, superseded_by, created_at);')
+    }
+  },
+  {
+    version: 7,
+    name: 'model_usage.run_id 唯一（同 run 重放不再重复计费）',
+    up() {
+      // ===== 为什么加这个唯一索引 =====
+      // saveRun（thread_runs）是 UPSERT：重放同一 runId 只有一条快照；
+      // saveUsage 却是裸 INSERT：同一个 runId 重放一次（客户端重试 / interrupt 后
+      // resume 再走一遍 finally），token 用量就落两条——配额 SUM 翻倍、账单翻倍。
+      // 实测：同 runId 写两次，配额统计从 1500 变 3000。
+      //
+      // ===== 为什么先删重复再建索引 =====
+      // 历史库里可能已经有重复行（正是这个缺陷造成的），带着重复 CREATE UNIQUE INDEX
+      // 会直接失败、服务起不来。先按 run_id 分组保留最早一条（MIN(id)）删掉其余，
+      // 再建索引——删除只影响重复记录中的多余副本，不丢任何一次真实调用。
+      targetDb.exec(`
+        DELETE FROM model_usage WHERE id NOT IN (
+          SELECT MIN(id) FROM model_usage GROUP BY run_id
+        );
+      `)
+      targetDb.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_run ON model_usage(run_id);')
+      console.log('[db] v7 model_usage.run_id 唯一索引已建立（历史重复已清理）')
     }
   }
 ]

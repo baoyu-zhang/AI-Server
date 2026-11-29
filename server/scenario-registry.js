@@ -50,6 +50,8 @@
  * 3. DOC_TYPES 合并了所有场景的 docType 并集，保证老调用方传 'resume' 仍然合法。
  */
 
+const path = require('node:path') // getPersistenceFiles 解析环境变量覆盖后的存储文件 basename
+
 // ========== 场景定义表 ==========
 // 每个场景必须声明：
 //   id：场景标识，SCENARIO 环境变量用这个值选中
@@ -103,7 +105,13 @@ const SCENARIOS = {
     // 业务面板：前端据此决定渲染哪个业务页签。
     // 数据驱动而不是在前端写 if (场景 === 'recruitment')——
     // 场景变多之后那种写法会越来越长，也容易漏掉新场景。
-    businessPanel: 'candidates'
+    businessPanel: 'candidates',
+    // 业务数据的持久化文件（相对 APP_DATA_DIR 根目录）：场景的业务状态不在 SQLite 里，
+    // 是独立 JSON。备份/恢复的清单由 getPersistenceFiles() 从这里统一导出——
+    // 之前 backup.js 手写这份清单，新场景上线就漏（contracts.json/orders.json
+    // 第一次实测就没进备份）。新增场景时必须在这里声明。
+    // env：对应 store 里的环境变量覆盖（与 scenario-tools/*/xxx-store.js 保持一致）
+    storeFile: { default: 'candidates.json', env: 'CANDIDATES_STORE_FILE' }
   },
 
   contract: {
@@ -140,7 +148,9 @@ const SCENARIOS = {
     entityLabelField: 'name',
     referenceLabelField: 'clauseId',
     // 合同场景暂时没有独立业务面板（前端只有「文档」页签）
-    businessPanel: ''
+    businessPanel: '',
+    // 合同审查结果落 contracts.json（见 scenario-tools/contract/contracts-store.js）
+    storeFile: { default: 'contracts.json', env: 'CONTRACTS_STORE_FILE' }
   },
 
   // 第三个场景：刻意挑的「不同形态」压力测试样本。
@@ -177,7 +187,9 @@ const SCENARIOS = {
     entityLabelField: 'name',
     referenceLabelField: 'policyId',
     // 订单场景的业务面板：订单清单（替代招聘场景的候选人清单）
-    businessPanel: 'orders'
+    businessPanel: 'orders',
+    // 订单主体是结构化数据，落 orders.json（见 scenario-tools/order/orders-store.js）
+    storeFile: { default: 'orders.json', env: 'ORDERS_STORE_FILE' }
   }
 }
 
@@ -309,6 +321,33 @@ function describeScenario() {
   }
 }
 
+/**
+ * 所有场景业务数据的持久化文件清单（去重后的文件名，相对 APP_DATA_DIR 根目录）。
+ *
+ * 供 backup.js / restore.js 做整卷快照的根文件清单：**备份这份清单，恢复同一份**，
+ * 两边不再各写一份——之前 backup 漏了 contracts.json/orders.json，就是
+ * 清单跟场景定义脱节造成的，现在加场景只改注册表，备份自动跟上。
+ *
+ * 为什么取**全场景并集**而不是当前场景：部署可能切换过 SCENARIO，
+ * 数据目录里还留着旧场景的 JSON；按当前场景挑文件会静默漏掉它们。
+ * 备份多一点几 KB 的 JSON，比恢复时丢一整个场景的业务状态便宜得多。
+ *
+ * 环境变量覆盖过的存储文件按 basename 计入（与各 store 的实际落盘位置一致）。
+ * 局限：若覆盖路径指向 APP_DATA_DIR 之外，整卷打包找不到该文件会自动跳过
+ * （backup.js 的 existsSync 检查），不会报错，但也不会备到——这属于非常规配置。
+ * @returns {string[]}
+ */
+function getPersistenceFiles() {
+  const files = new Set()
+  for (const s of Object.values(SCENARIOS)) {
+    const decl = s.storeFile
+    if (!decl) continue
+    const overridden = decl.env ? process.env[decl.env] : ''
+    files.add(overridden ? path.basename(overridden) : decl.default)
+  }
+  return Array.from(files)
+}
+
 module.exports = {
   SCENARIOS,
   DEFAULT_SCENARIO,
@@ -316,5 +355,6 @@ module.exports = {
   getBizFieldWhitelist,
   getAllDocTypes,
   parseScenarioBiz,
-  describeScenario
+  describeScenario,
+  getPersistenceFiles
 }
