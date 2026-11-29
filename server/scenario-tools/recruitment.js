@@ -207,17 +207,21 @@ async function onDocumentIngested({ docType, fileName, biz, userId }) {
  * 是招聘的业务概念。底座路由一旦写死这些字段名，换场景就得改底座。
  * 插件返回路由处理器，底座只负责挂载和鉴权。
  *
- * @param {{userId: string}} ctx
+ * @param {{userId?: string}} ctx 注册期上下文（为空，见下方说明）
  * @returns {{path: string, handler: Function}[]} 路由定义数组
+ *
+ * ★ userId 必须在【每个请求里】从 req.user 取，不能在注册时从 ctx 捕获。
+ * 原因：路由在进程启动时只注册一次，那时没有登录用户，ctx.userId 恒为空串；
+ * 而存储层把 !userId 视为"不过滤"，结果任意登录用户都能看到所有人的业务数据。
+ * 工具链路（serverTools）每请求传入真实 userId，没有这个问题——这里曾两条出口口径不一致。
  */
 function routes(ctx) {
-  const { userId } = ctx
-
   return [
     {
       path: '/api/candidates',
       handler: async (req, res) => {
         try {
+          const userId = req.user?.userId || ctx.userId || ''
           // 两路都圈定在当前用户的可见范围：自己的 + 鉴权前的无主旧数据
           const [resumes, records] = await Promise.all([
             getCandidates(userId),
@@ -254,6 +258,7 @@ function routes(ctx) {
       path: '/api/jobs',
       handler: async (req, res) => {
         try {
+          const userId = req.user?.userId || ctx.userId || ''
           const jobs = await getJobs(userId)
           res.json({ ok: true, data: jobs.map(job => ({ jobId: job.key, fileName: job.fileName, chunkCount: job.chunkCount })) })
         } catch (err) {

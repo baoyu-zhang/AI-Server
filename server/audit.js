@@ -15,11 +15,13 @@
 const db = require('./db')
 const { log } = require('./logger')
 
-const insert = () => db.prepare(
+// 每次 recordAudit 都重新 prepare，绝不缓存 statement。
+// 原因：db 是按 AsyncLocalStorage 里的 tenantId 路由的 Proxy，prepare() 会把
+// statement 绑定到「调用那一刻的租户库」。缓存下来后，第一个租户的 statement
+// 会被后续所有租户复用——实测 acme 的审计写进了 default 库、acme 自己库是空的。
+// SQLite 的 prepare 开销极小（一条 statement 几十微秒），正确性优先。
+const insertSql =
   'INSERT INTO audit_log (user_id, actor, action, target, detail, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-)
-
-let stmt = null
 
 /**
  * 记一条审计。
@@ -33,7 +35,7 @@ let stmt = null
  */
 function recordAudit(entry) {
   try {
-    if (!stmt) stmt = insert()
+    const stmt = db.prepare(insertSql) // 必须在当前租户上下文里准备，见上方注释
     const detail = entry.detail === undefined || entry.detail === null
       ? null
       : typeof entry.detail === 'string'

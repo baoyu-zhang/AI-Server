@@ -51,13 +51,21 @@ jobs:
 
       # 6) 后端关键文件语法检查：node --check 只做语法解析，不 require、不连数据库、
       #    不加载 embedding 模型、不调用任何外部 API，因此不需要运行中的服务与密钥。
-      #    用循环覆盖 server/ 顶层全部 .js，比逐个列举更不容易漏掉新增文件。
+      #    覆盖 server/ 顶层 + routes/ + scenario-tools/ 全部 .js。之前只检查顶层，
+      #    刚拆出的 routes/ 和三个场景插件都不在范围内，语法坏了 CI 也发现不了。
       - name: 后端关键文件语法检查（node --check）
         run: |
-          for f in server/*.js; do
+          for f in server/*.js server/routes/*.js server/scenario-tools/*.js server/scenario-tools/*/*.js; do
+            [ -f "$f" ] || continue
             echo "node --check $f"
             node --check "$f"
           done
+
+      # 6.5) 离线单测：npm test 串起 10 个不依赖服务/密钥/网络的测试文件，
+      #      含跨租户审计、记忆索引范围、队列重入、备份边界这些回归守护。
+      #      这次代码体检发现的两个 P0 之所以能存活，就是因为 CI 一条单测都不跑。
+      - name: 后端离线单测
+        run: npm --prefix server test
 
       # 7) 静态检查：只用 Node 内置 fs 读文件，不启动服务、不联网、不需要任何密钥。
       #    校验的是「第二阶段：去 demo 痕迹」与离线交付物完整性这类容易回退的事实，

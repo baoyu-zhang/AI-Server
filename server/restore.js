@@ -69,11 +69,11 @@ const DB_FILE = PATHS.DB_FILE                 // 正式库（WAL 模式单文件
 const SAFE_NAME = /^app-\d{8}-\d{6}(-\w+)?(-\d+)?\.(db|tar\.gz)$/
 const KEY_TABLES = ['users', 'threads']       // 判定「这确实是我们的业务库」的最小集合：没这两张表就是拿错文件了
 const FULL_DIRS = backup.INCLUDE_DIRS         // 整卷快照里的数据目录，与 backup.js 用同一份配置，避免两边漂移
-// 整卷快照根目录下的关键文件（与 backup.js packFullSnapshot 的打包清单保持同步）：
-//   tenants.json   租户注册表——不还原回去，所有租户「看起来没注册」，请求静默落到默认库；
-//   .tenant-secret BYOK 的解密密钥——不还原回去，所有自带 Key 解不开、静默回落平台计费。
-// 之前只打包不还原是恢复链路的真 bug：备份看着完整，恢复演练也只查 .db，根文件悄悄丢了。
-const FULL_ROOT_FILES = ['tenants.json', '.tenant-secret']
+// 整卷快照根目录关键文件：直接复用 backup.js 的清单，不再各写一份。
+// 之前两边各维护一份，backup 加了 tenants.json/.tenant-secret 而 restore 漏了，
+// 导致"备份看着完整、恢复却全丢"；后来又发现 candidates.json 和 .image-secret
+// 连备份都没带上。现在单一来源，改一处两边同步。
+const FULL_ROOT_FILES = backup.FULL_ROOT_FILES
 
 /** 是否为整卷快照（.tar.gz） */
 const isFullArchive = name => typeof name === 'string' && name.endsWith('.tar.gz')

@@ -58,6 +58,14 @@ const DISABLED = process.env.BACKUP_DISABLED === '1'
 const INCLUDE_DIRS = (process.env.BACKUP_INCLUDE_DIRS || 'images,uploads,vector-index,tenants')
   .split(',').map(s => s.trim()).filter(Boolean)
 
+// 整卷快照根目录下的关键文件，必须单独带上（都不在任何子目录里）：
+//   tenants.json   不带 → 恢复后所有租户「看起来没注册」，请求全部落到默认库——静默串号；
+//   .tenant-secret 不带 → 所有租户自带 Key（BYOK）解不开，静默回落平台 Key 计费；
+//   candidates.json 不带 → 招聘场景的候选人状态/评分全丢（它是独立 JSON 文件，不在 SQLite 里）；
+//   .image-secret  不带 → 历史图片的签名 URL 全部失效（签名密钥变了）。
+// 导出给 restore.js 复用，避免两边清单漂移——这次漏包两个文件就是两边各写一份造成的。
+const FULL_ROOT_FILES = ['tenants.json', '.tenant-secret', 'candidates.json', '.image-secret']
+
 const pad = n => String(n).padStart(2, '0')
 
 function stamp(d = new Date()) {
@@ -112,13 +120,10 @@ function packFullSnapshot(dbName) {
     const src = path.join(PATHS.DATA_DIR, dir)
     if (fs.existsSync(src)) args.push('-C', PATHS.DATA_DIR, dir)
   }
-  // 根目录关键文件，必须单独带上（都不在任何子目录里）：
-  //   tenants.json   不带 → 恢复后所有租户「看起来没注册」，请求全部落到默认库——静默串号；
-  //   .tenant-secret 不带 → 恢复后所有租户自带 Key（BYOK）解不开。解密失败会静默回落
-  //                     平台 Key 计费，客户用量悄悄记到平台账上，恢复演练时才炸雷。
-  //   两个文件必须配套：Key 是用 secret 加密的，带一半等于没带。恢复后 validateRegistryKeys()
-  //   会校验这对配套关系（见 restore.js）。
-  for (const f of ['tenants.json', '.tenant-secret']) {
+  // 根目录关键文件，必须单独带上（清单见 FULL_ROOT_FILES 与顶部注释）。
+  // tenants.json 与 .tenant-secret 必须配套：Key 是用 secret 加密的，带一半等于没带；
+  // 恢复后 validateRegistryKeys() 会校验这对配套关系（见 restore.js）。
+  for (const f of FULL_ROOT_FILES) {
     if (fs.existsSync(path.join(PATHS.DATA_DIR, f))) args.push('-C', PATHS.DATA_DIR, f)
   }
   execFileSync('tar', args, { stdio: 'pipe' })
@@ -253,4 +258,4 @@ if (require.main === module) {
   process.exit(res.ok ? 0 : 1)
 }
 
-module.exports = { backupNow, listBackups, startAutoBackup, BACKUP_DIR, INCLUDE_DIRS }
+module.exports = { backupNow, listBackups, startAutoBackup, BACKUP_DIR, INCLUDE_DIRS, FULL_ROOT_FILES }

@@ -245,16 +245,19 @@ function normalizeAmount(value) {
 
 /**
  * 订单场景的结构化数据接口。
- * @param {{userId: string}} ctx
+ * @param {{userId?: string}} ctx 注册期上下文（为空，见下方说明）
+ *
+ * ★ userId 必须在【每个请求里】从 req.user 取，不能在注册时从 ctx 捕获。
+ * 路由只在进程启动时注册一次，那时没有登录用户，ctx.userId 恒为空串；
+ * 存储层把 !userId 视为"不过滤"，会让任意登录用户看到所有人的订单。
  */
 function routes(ctx) {
-  const { userId } = ctx
-
   return [
     {
       path: '/api/orders',
       handler: async (req, res) => {
         try {
+          const userId = req.user?.userId || ctx.userId || ''
           const [orders, records] = await Promise.all([
             getEntities(userId),
             listOrders({ userId })
@@ -290,6 +293,7 @@ function routes(ctx) {
       path: '/api/order-policies',
       handler: async (req, res) => {
         try {
+          const userId = req.user?.userId || ctx.userId || ''
           const policies = await getReferences(userId)
           res.json({ ok: true, data: policies.map(p => ({ policyId: p.key, fileName: p.fileName, chunkCount: p.chunkCount })) })
         } catch (err) {

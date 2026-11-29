@@ -522,8 +522,9 @@ async function findSimilarMemories(userId, content, topK = 5) {
  * 否则会出现"刚对完账又被别人改了"的竞态。
  * 所以它内部直接调用 *Unsafe 版本（不再二次排队，避免自己等自己）。
  *
- * @param {string} userId 只对账某个用户；不传则对账所有用户
- * @param {Array<object>} dbMemories 该用户（或全体）的记忆列表
+ * @param {string} userId 只对账某个用户（删除也只限该用户，绝不碰别人）；不传则对账所有用户
+ * @param {Array<object>} dbMemories 该用户（或全体）的记忆列表。单用户对账时只传这个用户的，
+ *   否则会以偏概全把别人当成"库里已删"而清出索引。
  * @returns {Promise<{indexed:number, removed:number, rebuilt:number}>}
  */
 async function reconcileIndex(userId, dbMemories) {
@@ -554,8 +555,16 @@ async function reconcileIndex(userId, dbMemories) {
       }
     }
 
+    // ★ 删除必须限定范围：单用户对账只能删这个用户的条目。
+    // 原实现遍历索引里所有条目，"不在 wanted 里就删"，而 wanted 只包含当前用户
+    // 传进来的记忆——实测 u1 调一次 /api/account/memory/reindex，把 u2 的两条
+    // 记忆索引一起删掉了（removed:2），别人的语义检索静默退化成 BM25-only。
+    // 这个接口普通用户就能调，所以不是理论风险。
+    // 只有 userId 为空（全量对账，运维脚本用）时才允许清理所有用户的孤儿条目。
+    const scope = userId ? String(userId) : null
     let removed = 0
     for (const item of items) {
+      if (scope && String(item.metadata?.userId ?? '') !== scope) continue // 别人的条目不碰
       if (!wanted.has(item.id)) {
         await index.deleteItem(item.id)
         removed++

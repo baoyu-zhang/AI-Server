@@ -187,17 +187,20 @@ async function onDocumentIngested({ docType, fileName, biz, userId }) {
  * 与招聘场景的 /api/candidates、/api/jobs 对称，但路径和字段完全不同——
  * 证明前端数据接口也是可插拔的。
  *
- * @param {{userId: string}} ctx
+ * @param {{userId?: string}} ctx 注册期上下文（为空，见下方说明）
  * @returns {{path: string, handler: Function}[]}
+ *
+ * ★ userId 必须在【每个请求里】从 req.user 取，不能在注册时从 ctx 捕获。
+ * 路由只在进程启动时注册一次，那时 ctx.userId 恒为空串；存储层把 !userId
+ * 视为"不过滤"，导致任意登录用户能看到所有人的合同数据。
  */
 function routes(ctx) {
-  const { userId } = ctx
-
   return [
     {
       path: '/api/contracts',
       handler: async (req, res) => {
         try {
+          const userId = req.user?.userId || ctx.userId || ''
           const [contracts, records] = await Promise.all([
             getEntities(userId),
             listContractRecords({ userId })
@@ -229,6 +232,7 @@ function routes(ctx) {
       path: '/api/standards',
       handler: async (req, res) => {
         try {
+          const userId = req.user?.userId || ctx.userId || ''
           const standards = await getReferences(userId)
           res.json({ ok: true, data: standards.map(s => ({ clauseId: s.key, fileName: s.fileName, chunkCount: s.chunkCount })) })
         } catch (err) {

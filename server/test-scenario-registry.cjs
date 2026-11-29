@@ -420,6 +420,16 @@ console.log('\n【6】底座与业务符号解耦（源码级断言）')
 
 const fs = require('node:fs')
 const indexSrc = fs.readFileSync(path.join(__dirname, 'index.js'), 'utf8')
+// 2026-11-29 拆分后底座不再只有 index.js：解耦断言要看全部底座文件，
+// 否则把业务符号搬到一个新模块里就能"通过测试"——那是自欺欺人。
+const baseFiles = [
+  'index.js', 'agui-tools.js', 'agui-protocol.js', 'session-ownership.js',
+  'rbac.js', 'model-access.js', 'chat-rate-limit.js', 'bootstrap.js',
+  'routes/public.js', 'routes/index.js', 'routes/agui.js', 'routes/documents.js',
+  'routes/compat.js', 'routes/misc.js', 'routes/credentials.js',
+  'routes/admin.js', 'routes/error-handler.js'
+]
+const baseSrc = baseFiles.map(f => fs.readFileSync(path.join(__dirname, f), 'utf8')).join('\n')
 
 check('index.js 不再引用 CANDIDATE_STATUS / upsertCandidate / recordScore', () => {
   assert.ok(!/\bCANDIDATE_STATUS\b/.test(indexSrc), 'index.js 不该引用 CANDIDATE_STATUS')
@@ -445,9 +455,9 @@ check('rag-vector.js 不再硬编码业务字段名（除场景注册表外）',
   assert.ok(!hardcoded, 'biz 对象不该硬编码 candidateId')
 })
 
-check('index.js 通过插件加载器引用场景工具', () => {
-  assert.ok(/require\('\.\/scenario-tools'\)/.test(indexSrc), '应通过 scenario-tools 加载插件')
-  assert.ok(/require\('\.\/scenario-registry'\)/.test(indexSrc), '应通过 scenario-registry 取场景定义')
+check('底座通过插件加载器引用场景工具（不再写死在入口）', () => {
+  assert.ok(/require\(['"]\.{1,2}\/scenario-tools['"]\)/.test(baseSrc), '底座应通过 scenario-tools 加载插件')
+  assert.ok(/require\(['"]\.{1,2}\/scenario-registry['"]\)/.test(baseSrc), '底座应通过 scenario-registry 取场景定义')
 })
 
 check('index.js 里没有订单业务符号（第三场景也没渗进底座）', () => {
@@ -467,17 +477,30 @@ check('index.js 里没有「订单」这类业务词的工具定义', () => {
   assert.ok(!toolDefs, `index.js 不该有带"订单"的工具描述，实际命中 ${toolDefs ? toolDefs.length : 0} 处`)
 })
 
-check('底座没有硬编码任何业务字段名（三个场景的字段都不该出现在底座代码里）', () => {
-  // 这些字段名应该只出现在 scenario-registry.js 里。
+check('底座合集没有硬编码任何业务字段名（三个场景的字段都不该出现在底座代码里）', () => {
+  // 这些字段名应该只出现在 scenario-registry.js / scenario-tools 插件里。
   // 底座**代码**里出现就说明有人把业务写回底座了。
   // 注释里提到它们是可以的（解释历史与设计取舍），所以要先把注释剥掉再查。
-  const codeOnly = indexSrc
+  const codeOnly = baseSrc
     .replace(/\/\*[\s\S]*?\*\//g, '')   // 块注释
     .replace(/^\s*\/\/.*$/gm, '')        // 行注释
   for (const field of ['candidateId', 'jobId', 'contractId', 'clauseId', 'orderId', 'policyId']) {
     const hits = codeOnly.match(new RegExp(`\\b${field}\\b`, 'g'))
-    assert.ok(!hits, `index.js 代码里不该出现业务字段 ${field}，实际 ${hits ? hits.length : 0} 处`)
+    assert.ok(!hits, `底座代码里不该出现业务字段 ${field}，实际 ${hits ? hits.length : 0} 处`)
   }
+})
+
+check('入口保持薄装配：行数与 require 数量受控', () => {
+  const lines = indexSrc.split('\n').length
+  assert.ok(lines < 150, `index.js 应控制在 150 行以内，实际 ${lines} 行——说明又有职责被塞回入口`)
+  const requires = indexSrc.match(/require\(/g) || []
+  assert.ok(requires.length <= 16, `index.js 的 require 应 ≤16 处，实际 ${requires.length} 处`)
+})
+
+check('入口不重复 require 同一个模块', () => {
+  const paths = [...indexSrc.matchAll(/require\(['"]([^'"]+)['"]\)/g)].map(m => m[1])
+  const dup = paths.filter((p, i) => paths.indexOf(p) !== i)
+  assert.ok(!dup.length, `index.js 重复 require：${[...new Set(dup)].join(', ')}`)
 })
 
 // ============================================================
