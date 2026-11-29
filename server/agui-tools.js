@@ -25,6 +25,7 @@ const { loadScenarioPlugin } = require('./scenario-tools')
 const { isMcpApprovalTool, getMcpToolInfo, callMcpTool } = require('./mcp-client')
 const { recordAudit } = require('./audit')
 const { parseToolArguments } = require('./agui-protocol')
+const { scanInjection, injectionWarning } = require('./prompt-guard') // 检索片段的注入扫描与就地警告
 
 // 判断用户问题是否在问本次附件；短问题（如“这是什么”）也按附件意图处理
 function isAttachmentQuery(query, files) {
