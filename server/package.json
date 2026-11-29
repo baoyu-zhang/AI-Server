@@ -42,7 +42,9 @@
     "test:contract": "node test-contract-review.cjs",
     "test:e2e-scenario": "node e2e-second-scenario.mjs",
     "test:e2e-scenario3": "node e2e-third-scenario.mjs",
-    "test:order": "node test-order-review.cjs"
+    "test:order": "node test-order-review.cjs",
+    "test:index-concurrency": "node test-vector-index-concurrency.cjs",
+    "test:restore-boundary": "node test-restore-boundary.cjs"
   },
   "keywords": [],
   "author": "",

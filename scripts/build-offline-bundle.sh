@@ -131,6 +131,39 @@ echo ""
 # 这样 web/、server/、model-cache/ 三处都能被 COPY 到。
 # --platform 决定镜像架构（必须匹配客户机 CPU，见上方变量区的说明）；
 # node:22-bookworm-slim 是多架构 manifest，会自动解析到对应架构的基础镜像。
+# 构建期固化版本标识：客户镜像里没有 .git（Dockerfile.offline 不 COPY），
+# 运行时 build-info.js 只能读这个文件。「1.0.0」对不上是哪一份包，带上 commit 和时间才能做台账。
+# 用 python3 写 JSON 避免 shell 拼接转义问题；构建完由 trap/末尾清理，不留在工作区。
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+if command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+  "$PYTHON_BIN" - "$ROOT" "$DATE" <<'PY'
+import json, os, subprocess, sys, datetime
+root, date = sys.argv[1], sys.argv[2]
+try:
+    version = json.load(open(os.path.join(root, 'package.json'))).get('version', 'unknown')
+except Exception:
+    version = 'unknown'
+try:
+    commit = subprocess.check_output(
+        ['git', '-C', root, 'rev-parse', '--short=12', 'HEAD'],
+        stderr=subprocess.DEVNULL, text=True).strip()
+except Exception:
+    commit = None
+payload = {
+    'version': version,
+    'commit': commit,
+    'builtAt': datetime.datetime.now().astimezone().isoformat(timespec='seconds'),
+    'batch': date,
+}
+with open(os.path.join(root, 'server', 'VERSION.json'), 'w', encoding='utf-8') as f:
+    json.dump(payload, f, ensure_ascii=False, indent=2)
+    f.write('\n')
+print(f"  版本标识：{version}@{commit or 'no-git'}（{payload['builtAt']}）")
+PY
+else
+  echo "  ⚠️ 未找到 python3，跳过 VERSION.json（health 将回落 package.json 版本）" >&2
+fi
+
 echo "[2/5] 构建离线镜像（Dockerfile.offline，目标架构 ${TARGET_PLATFORM}）…"
 docker build --platform "$TARGET_PLATFORM" -f Dockerfile.offline -t "$TAG" -t "$LATEST" .
 echo ""
@@ -220,3 +253,6 @@ echo "   ⚠️ 提醒 1：离线包内不含 .env / branding.json / license.jso
 echo "             这些必须由客户机现场生成并妥善保管。"
 echo "   ⚠️ 提醒 2：镜像架构在构建时固化，客户机 CPU 不匹配只能重新打包，改 compose 无效。"
 echo "   ⚠️ 提醒 3：docs/legal/ 均为模板草案，正式签署前必须由法务结合实际情况审核修订。"
+
+# VERSION.json 已固化进镜像，工作区里的那份是构建期临时产物，清掉避免污染 git 状态。
+rm -f "$ROOT/server/VERSION.json"

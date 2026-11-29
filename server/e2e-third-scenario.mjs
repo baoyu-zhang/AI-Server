@@ -751,6 +751,11 @@ try {
   failed++
   console.log(`\n   ❌ 执行异常：${err.message}`)
   console.log(err.stack?.split('\n').slice(0, 6).join('\n'))
+  // 服务中途崩溃时 fetch failed 的消息毫无信息量，把子进程日志打出来才能定位。
+  if (serverLog) {
+    console.log('\n   --- 服务端日志（最后 40 行）---')
+    console.log(serverLog.split('\n').slice(-40).map(l => '   ' + l).join('\n'))
+  }
 } finally {
   server?.kill('SIGTERM')
   gw.server.close()

@@ -48,6 +48,10 @@ function printHelp() {
     '  --password <值>            管理员密码；不传则自动生成 ≥16 位强随机串',
     '  --api-key <值>             DEEPSEEK_API_KEY；不传则留空并给中文警告',
     '  --data-dir <值>            APP_DATA_DIR（默认 /app/data，需与 compose 卷挂载一致）',
+    '  --license-enforce <0|1>    到期/超额/签名异常是否拒绝新登录；由合同口径决定',
+    '                             1 时必须同时用 --license-secret 提供签名密钥，否则拒绝生成',
+    '  --license-secret <值>      LICENSE_SIGN_SECRET（与 gen-license 签发时用的同一把）',
+    '  --license-file <值>        LICENSE_FILE 路径（默认 /app/data/license.json）',
     '  --force                    允许覆盖已存在的 deploy/.env（覆盖前自动备份）',
     '  -h, --help                 显示本帮助',
     '',
@@ -59,7 +63,7 @@ function printHelp() {
 
 function parseArgs(argv) {
   const opts = { nonInteractive: false, force: false }
-  const valueFlags = new Set(['username', 'password', 'api-key', 'data-dir'])
+  const valueFlags = new Set(['username', 'password', 'api-key', 'data-dir', 'license-enforce', 'license-secret', 'license-file'])
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === '--non-interactive') { opts.nonInteractive = true; continue }
@@ -140,6 +144,23 @@ function validate(config) {
   if (/^\d+$/.test(config.password)) {
     throw new Error('密码不能是纯数字')
   }
+
+  // 许可强制是高危开关：开启后到期/超额/签名异常会拒绝新登录。
+  // 如果没配签名密钥和许可文件就开了，客户现场会「所有人登不进来」才发现问题。
+  const enforce = config.licenseEnforce
+  if (enforce !== undefined && enforce !== '0' && enforce !== '1') {
+    throw new Error('--license-enforce 只能是 0 或 1')
+  }
+  if (enforce === '1') {
+    if (!config.licenseSecret) {
+      throw new Error('开启 --license-enforce=1 必须同时传 --license-secret（签发许可文件用的同一把密钥），否则许可无法验签、所有人都登不进来')
+    }
+    if (config.licenseSecret.length < 12) {
+      throw new Error('LICENSE_SIGN_SECRET 太短（<12 位），必须使用签发许可文件时的原密钥')
+    }
+    console.warn('\n⚠️ 已按合同口径开启许可强制：到期 / 超额 / 签名异常将拒绝新登录。')
+    console.warn('   请确认 license.json 已放入 APP_DATA_DIR，且签发密钥与这里填的一致。\n')
+  }
 }
 
 // ---------------------------------------------------------------- 交互提问
@@ -170,7 +191,10 @@ async function collectConfig(opts) {
       username: opts.username || 'admin',
       password: opts.password || strongPassword(),
       apiKey: opts['api-key'] || '',
-      dataDir: opts['data-dir'] || '/app/data'
+      dataDir: opts['data-dir'] || '/app/data',
+      licenseEnforce: opts['license-enforce'],
+      licenseSecret: opts['license-secret'] || '',
+      licenseFile: opts['license-file'] || ''
     }
   }
   return askInteractively()
@@ -184,10 +208,17 @@ async function collectConfig(opts) {
  * 只匹配行首的 KEY=...，被 # 注释掉的可选变量不会被误改。
  */
 function render(templateText, values) {
+  // 许可三项在模板里是注释行（# LICENSE_ENFORCE=0），默认保持注释不动。
+  // 只有合同明确指定时才取消注释并写入——这样「没传参数 = 保持默认行为」的零回归约定不变。
+  const licenseKeys = new Set(['LICENSE_ENFORCE', 'LICENSE_SIGN_SECRET', 'LICENSE_FILE'])
   return templateText.split(/\r?\n/).map(line => {
     const m = line.match(/^([A-Z][A-Z0-9_]*)=(.*)$/)
     if (m && Object.prototype.hasOwnProperty.call(values, m[1])) {
       return m[1] + '=' + values[m[1]]
+    }
+    const commented = line.match(/^# ([A-Z][A-Z0-9_]*)=(.*)$/)
+    if (commented && licenseKeys.has(commented[1]) && Object.prototype.hasOwnProperty.call(values, commented[1])) {
+      return commented[1] + '=' + values[commented[1]]
     }
     return line
   }).join('\n')
@@ -244,6 +275,13 @@ async function main() {
     ADMIN_PASSWORD: config.password,
     APP_DATA_DIR: config.dataDir,
     IMAGE_SIGN_SECRET: imageSignSecret()
+  }
+  // 合同口径落到脚本：不传 --license-enforce 时一个键都不写，模板保持注释（默认不阻断）。
+  // 传了才按值写入，强制开启时密钥/文件路径必须一起给（validate 已护栏）。
+  if (config.licenseEnforce !== undefined) {
+    values.LICENSE_ENFORCE = config.licenseEnforce
+    values.LICENSE_SIGN_SECRET = config.licenseSecret
+    if (config.licenseFile) values.LICENSE_FILE = config.licenseFile
   }
   const content = render(fs.readFileSync(TEMPLATE, 'utf8'), values)
   // 0600：只有文件所有者可读写，防止同机其他用户读到明文密钥。

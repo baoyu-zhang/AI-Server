@@ -1,4 +1,5 @@
 const { LocalIndex } = require('vectra'); // 引入 Vectra 本地向量库
+const { createIndexSerializer } = require('./index-serializer'); // Vectra 索引无并发保护，读写入队
 const path = require('path'); // 引入路径模块
 require('dotenv').config(); // 读取 .env，支持用 HF_ENDPOINT / EMBEDDING_MODEL 覆盖默认配置
 const { pipeline, env } = require('@xenova/transformers'); // 引入 transformers.js，本地跑 embedding 模型
@@ -30,14 +31,21 @@ if (process.env.TRANSFORMERS_CACHE || PATHS.MODEL_CACHE_DIR) {
 }
 const index = new LocalIndex(PATHS.VECTOR_INDEX_DIR);
 
+// 与 memory-vector 各自持锁：两个实例目录不同、互不影响，但同一实例上的读写必须排队。
+// Vectra 的 fs.writeFile 非原子 + this._update 并发不安全，批量上传/并发删除会写坏 index.json。
+const indexSerializer = createIndexSerializer('rag-vector');
+const withIndexLock = indexSerializer.serialize;
+
 // 初始化向量库
 async function initVectorStore() {
-  if (!await index.isIndexCreated()) {
-    await index.createIndex();
-    console.log("✅ Vectra向量索引创建成功")
-  } else {
-    console.log("✅ Vectra向量索引已存在，直接加载")
-  }
+  await withIndexLock(async () => {
+    if (!await index.isIndexCreated()) {
+      await index.createIndex();
+      console.log("✅ Vectra向量索引创建成功")
+    } else {
+      console.log("✅ Vectra向量索引已存在，直接加载")
+    }
+  });
 }
 
 // 模型只加载一次，后续所有请求复用同一个实例
@@ -139,21 +147,25 @@ async function batchInsertEmbedding(chunks, fileName, meta = {}) {
   // 之后前端按它删除，不再靠 fileName——两个用户传同名文件时也不会互相误删。
   // 没传就回落到 fileName，保证旧调用方与历史数据（本来就没有 fileId）行为不变。
   const fileId = meta.fileId || fileName
-  for (let i = 0; i < chunks.length; i++) {
-    await index.insertItem({
-      vector: vectors[i],
-      metadata: {
-        fileName,
-        fileId, // 文档级唯一标识；老数据没有该字段，列表/删除侧都用 fileName 兜底
-        content: chunks[i],
-        // 片段在原文中的序号：引用定位（点击引用看前后段）全靠它排序取邻域。
-        // 旧语料没有这个字段，定位接口要按缺失兜底
-        chunkIndex: i,
-        createdAt: Date.now(), // 记录入库时间，前端文档列表可按时间排序
-        ...biz // 展开在后：业务字段追加进 metadata
-      }
-    });
-  }
+  // embedding 推理已在锁外完成（见上方 getEmbeddings），这里只串行化索引写入。
+  // 整批 insert 进同一把锁：两个文档并发上传时若各自插一半，Vectra 的非原子写盘会互相覆盖。
+  await withIndexLock(async () => {
+    for (let i = 0; i < chunks.length; i++) {
+      await index.insertItem({
+        vector: vectors[i],
+        metadata: {
+          fileName,
+          fileId, // 文档级唯一标识；老数据没有该字段，列表/删除侧都用 fileName 兜底
+          content: chunks[i],
+          // 片段在原文中的序号：引用定位（点击引用看前后段）全靠它排序取邻域。
+          // 旧语料没有这个字段，定位接口要按缺失兜底
+          chunkIndex: i,
+          createdAt: Date.now(), // 记录入库时间，前端文档列表可按时间排序
+          ...biz // 展开在后：业务字段追加进 metadata
+        }
+      });
+    }
+  });
   invalidateBm25(); // 语料变了，倒排缓存必须失效，否则新文档检索不到
 }
 
@@ -215,7 +227,7 @@ function getBm25Index() {
   if (bm25Cache) return Promise.resolve(bm25Cache);
   if (!bm25Pending) {
     bm25Pending = (async () => {
-      const items = await index.listItems();
+      const items = await withIndexLock(() => index.listItems());
       const docs = [];
       const df = new Map(); // token -> 出现在多少个文档里
       let totalLen = 0;
@@ -340,7 +352,7 @@ async function retrieveCandidates(query, pool, filter, userId) {
   // embedding 推理与倒排索引构建互不依赖，必须并行；串行会让两段耗时直接相加
   const [queryVector, bm25Index] = await Promise.all([getEmbedding(query), getBm25Index()]);
   // Vectra 0.15 的签名是 queryItems(vector, query, topK, filter, isBm25)，这里只用语义那一路
-  const denseItems = await index.queryItems(queryVector, query, pool, filter);
+  const denseItems = await withIndexLock(() => index.queryItems(queryVector, query, pool, filter));
   // 可见性不交给 Vectra：它的 filter 只认"值精确相等"，表达不了"userId 等于某人或不存在"。
   // 所以召回时只带业务 filter（扩大召回池），可见性在下面用自己的 matchesFilter 统一收口——
   // 这样 BM25 路与向量路的"谁能看见"必然是同一套语义，不会出现一边漏一边严。
@@ -474,7 +486,7 @@ async function getBm25Stats() {
  * 【可选CRUD：查询全部向量】
  */
 async function getAllItems() {
-  return await index.listItems() // Vectra 0.15 只有 listItems()，没有 getItems()
+  return await withIndexLock(() => index.listItems()) // Vectra 0.15 只有 listItems()，没有 getItems()
 }
 
 /**
@@ -487,7 +499,7 @@ async function getAllItems() {
  * @returns {Promise<Array<{fileName: string, fileId: string, chunkCount: number, createdAt: number, docType?: string, jobId?: string, candidateId?: string}>>}
  */
 async function getDocuments(userId) {
-  const items = await index.listItems()
+  const items = await withIndexLock(() => index.listItems())
   const vis = visibilityFilter(userId);
   const map = new Map()
   for (const item of items) {
@@ -527,7 +539,7 @@ async function getDocuments(userId) {
  * @returns {Promise<Array<{key: string, fileName: string, chunkCount: number, createdAt: number}>>}
  */
 async function groupByBizField(field, predicate, userId) {
-  const items = await index.listItems()
+  const items = await withIndexLock(() => index.listItems())
   const vis = visibilityFilter(userId);
   const map = new Map()
   for (const item of items) {
@@ -599,15 +611,19 @@ async function getJobs(userId) {
  * @returns {Promise<number>} 删除的片段数
  */
 async function deleteDocument(fileName, userId) {
-  const items = await index.listItems()
-  const vis = visibilityFilter(userId);
-  const ids = items
-    .filter(item => item.metadata?.fileName === fileName)
-    .filter(item => !vis || matchesFilter(item.metadata, vis))
-    .map(item => item.id)
-  if (ids.length) await index.deleteItems(ids)
-  invalidateBm25() // 删完必须重建倒排，否则被删的片段还能被关键词召回
-  return ids.length
+  // 读-改-写整段进同一把锁：list 与 delete 之间若插进另一个写操作，
+  // 对方的片段可能落进这批 id 里被连带删掉，或本批 id 已被别人删掉导致 Vectra 内部状态错乱。
+  return await withIndexLock(async () => {
+    const items = await index.listItems() // 已在同把锁内，嵌套会自锁
+    const vis = visibilityFilter(userId);
+    const ids = items
+      .filter(item => item.metadata?.fileName === fileName)
+      .filter(item => !vis || matchesFilter(item.metadata, vis))
+      .map(item => item.id)
+    if (ids.length) await index.deleteItems(ids)
+    invalidateBm25() // 删完必须重建倒排，否则被删的片段还能被关键词召回
+    return ids.length
+  })
 }
 
 /**
@@ -629,20 +645,23 @@ async function deleteDocument(fileName, userId) {
  * @returns {Promise<number>} 删除的片段数（0 = 不存在或无权删除）
  */
 async function deleteDocumentByFileId(fileId, userId) {
-  const items = await index.listItems()
-  const vis = visibilityFilter(userId);
-  const ids = items
-    .filter(item => {
-      const meta = item.metadata || {}
-      // 有 fileId 的新条目按 fileId 精确匹配；没有 fileId 的老条目回落到 fileName 匹配
-      if (meta.fileId !== undefined && meta.fileId !== null) return meta.fileId === fileId
-      return meta.fileName === fileId
-    })
-    .filter(item => !vis || matchesFilter(item.metadata, vis))
-    .map(item => item.id)
-  if (ids.length) await index.deleteItems(ids)
-  invalidateBm25() // 删完必须重建倒排，否则被删的片段还能被关键词召回
-  return ids.length
+  // 同 deleteDocument：读-改-写必须在同一把锁内完成
+  return await withIndexLock(async () => {
+    const items = await index.listItems() // 已在同把锁内，嵌套会自锁
+    const vis = visibilityFilter(userId);
+    const ids = items
+      .filter(item => {
+        const meta = item.metadata || {}
+        // 有 fileId 的新条目按 fileId 精确匹配；没有 fileId 的老条目回落到 fileName 匹配
+        if (meta.fileId !== undefined && meta.fileId !== null) return meta.fileId === fileId
+        return meta.fileName === fileId
+      })
+      .filter(item => !vis || matchesFilter(item.metadata, vis))
+      .map(item => item.id)
+    if (ids.length) await index.deleteItems(ids)
+    invalidateBm25() // 删完必须重建倒排，否则被删的片段还能被关键词召回
+    return ids.length
+  })
 }
 
 /**
@@ -660,7 +679,7 @@ async function deleteDocumentByFileId(fileId, userId) {
  * @returns {Promise<Array<{chunkIndex: number, content: string, current: boolean}>>}
  */
 async function getDocumentContext(fileName, chunkIndex, windowSize = 1, userId) {
-  const items = await index.listItems()
+  const items = await withIndexLock(() => index.listItems())
   const vis = visibilityFilter(userId);
   // 同名文件可能有多个片段；先圈定可见范围内的同名条目再排序
   const chunks = items
@@ -683,8 +702,10 @@ async function getDocumentContext(fileName, chunkIndex, windowSize = 1, userId) 
  * 【可选CRUD：清空整个向量库】
  */
 async function clearVectorIndex() {
-  await index.deleteIndex();
-  await index.createIndex();
+  await withIndexLock(async () => {
+    await index.deleteIndex();
+    await index.createIndex();
+  });
   invalidateBm25(); // 库已清空，缓存里的旧语料必须一起丢掉
 }
 
@@ -711,5 +732,7 @@ module.exports = {
   clearVectorIndex,
   // 离线模式体检：给健康检查与启动日志用，判断当前是 vector 还是 bm25-only
   getEmbeddingMode: local.getEmbeddingMode,
-  describeEmbeddingMode: local.describeMode
+  describeEmbeddingMode: local.describeMode,
+  // 索引体检：并发写若绕过队列导致损坏会自动重建并计数，测试断言为 0、线上观察增长
+  getIndexRebuildCount: indexSerializer.getRebuildCount
 }

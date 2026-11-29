@@ -197,34 +197,13 @@ function fuseMemoryRRF(denseHits, keywordHits, topK) {
 // ===========================================================================
 // 为什么锁覆盖读操作：loadIndexData() 在内存里没有数据时会去读 index.json，
 // 而写操作此刻可能正写到一半（fs.writeFile 不是原子替换），读到半截文件就是解析失败。
-let indexChain = Promise.resolve()
-
-/**
- * 索引自愈次数（进程内累计）。
- *
- * 为什么要把它变成可观测的指标：索引损坏时 ensureIndexHealthy 会自动重建，
- * 功能上"恢复了"，但损坏这件事本身说明有并发写没被挡住——
- * 自愈把症状治好了，却把病因藏起来了。所以这里记一个计数：
- *   - 测试可以断言它为 0（并发没有造成损坏）；
- *   - 线上可以通过 GET /api/memory 的体检字段看到它增长（说明队列被绕过了）。
- */
-let indexRebuildCount = 0
-
-/**
- * 把一次索引操作排进串行队列。
- *
- * 队列本身不能被前一个任务的失败卡死，所以串联用的那条链只关心"完成"，
- * 不关心"成功"——失败信息由调用方自己的 try/catch 处理。
- *
- * @template T
- * @param {() => Promise<T>} fn 要执行的索引操作
- * @returns {Promise<T>}
- */
-function serializeIndexOp(fn) {
-  const result = indexChain.then(fn, fn)
-  indexChain = result.then(() => undefined, () => undefined)
-  return result
-}
+//
+// 队列实现已抽到 index-serializer.js 供 rag-vector 复用（两个实例各持一把锁）。
+// 自愈次数 rebuildCount 也一并搬过去，语义不变：索引损坏时 ensureIndexHealthy 自动重建，
+// 功能恢复了，但「损坏」这件事说明有并发写没被挡住，必须可观测而不是被自愈藏起来。
+const { createIndexSerializer } = require('./index-serializer')
+const indexSerializer = createIndexSerializer('memory-vector')
+const serializeIndexOp = indexSerializer.serialize
 
 /** 记忆在向量库里的条目 id：用 SQLite 主键，前缀避免与文档条目语义混淆 */
 function memoryItemId(userId, memoryId) {
@@ -255,8 +234,7 @@ async function ensureIndexHealthy() {
     await index.listItems()
     return true
   } catch (err) {
-    indexRebuildCount++
-    console.warn('[memory-vector] 索引不可用，自动重建（第 %d 次）：%s', indexRebuildCount, err.message)
+    indexSerializer.noteRebuild(err.message)
     try {
       await index.deleteIndex()
     } catch (e) {
@@ -608,7 +586,7 @@ async function getMemoryIndexStats() {
       const u = String(item.metadata?.userId ?? 'unknown')
       byUser[u] = (byUser[u] || 0) + 1
     }
-    return { total: items.length, byUser, rebuildCount: indexRebuildCount }
+    return { total: items.length, byUser, rebuildCount: indexSerializer.getRebuildCount() }
   })
 }
 

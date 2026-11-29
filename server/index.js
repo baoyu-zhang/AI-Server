@@ -167,6 +167,9 @@ app.get('/api/health', (req, res) => {
     ok,
     ready: ok,
     uptime: Math.round(process.uptime()),
+    // 版本与构建时间：私有化一客户一部署，客户报障时第一句话就是"你跑的是哪版"。
+    // 多份部署台账也靠它做基线（见 build-info.js）。
+    build: require('./build-info').getBuildInfo(),
     activeRequests: getActiveRequests(),
     shuttingDown: isShuttingDown(),
     // embedding worker 状态：worker 挂了会自动降级到主线程同步推理，功能不中断，
@@ -287,6 +290,9 @@ if (!DEEPSEEK_API_KEY) { // 校验 API Key 是否缺失
   console.error('❌ .env 缺少 DEEPSEEK_API_KEY') // 缺失时输出错误提示
   process.exit(1) // 终止进程，避免带着错误配置继续运行
 }
+// 配置自检：只打印核对表、不改变行为。重点是「能启动但行为不对」的项
+// （网关地址、场景名、Host 域名白名单、许可口径），现场部署照着核一遍。
+require('./config-check').printConfigCheck()
 
 // 模型客户端、token 统计、上下文裁剪、附件注入、streamText 调用都已移到 chat-core.js
 
@@ -2156,48 +2162,13 @@ app.post('/api/documents/context', async (req, res) => {
     res.status(500).json({ error: err.message })
   }
 })
-// ============ API Key 管理 ============
-// 三个接口都要求 authType === 'session'（浏览器本人操作）：
-// 不允许"用一把 key 去签发/吊销另一把 key"——凭证自举意味着泄露一把 key
-// 攻击者就能抹掉痕迹再签发新 key，等于吊销机制完全失效。
-
-// 签发：响应里的 key 是完整明文，只此一次。前端要提示用户立刻保存。
-app.post('/api/keys', requireAuth, (req, res) => {
-  if (req.user.authType !== 'session') {
-    return res.status(403).json({ error: 'API Key 不能用于管理其他 Key，请在网页登录后操作' })
-  }
-  try {
-    const { key, record } = createApiKey(req.user.userId, req.body?.name)
-    recordAudit({ userId: req.user.userId, actor: req.user.username, action: 'apikey.create', target: record.keyPrefix, ip: req.ip })
-    res.json({ ok: true, key, record })
-  } catch (err) {
-    console.error('签发 API Key 失败', err)
-    res.status(500).json({ error: err.message })
-  }
-})
-
-// 列表：脱敏展示（前缀 + 用没用过 + 有没有吊销），永远不含明文和哈希
-app.get('/api/keys', requireAuth, (req, res) => {
-  if (req.user.authType !== 'session') {
-    return res.status(403).json({ error: 'API Key 不能用于管理其他 Key，请在网页登录后操作' })
-  }
-  res.json({ ok: true, data: listApiKeys(req.user.userId) })
-})
-
-// 吊销：立即失效（authenticateApiKey 看到 revoked_at 直接拒），无法恢复，只能重新签发
-app.post('/api/keys/:id/revoke', requireAuth, (req, res) => {
-  if (req.user.authType !== 'session') {
-    return res.status(403).json({ error: 'API Key 不能用于管理其他 Key，请在网页登录后操作' })
-  }
-  try {
-    const ok = revokeApiKey(req.user.userId, req.params.id)
-    if (!ok) return res.status(404).json({ error: 'Key 不存在或已吊销' })
-    recordAudit({ userId: req.user.userId, actor: req.user.username, action: 'apikey.revoke', target: req.params.id, ip: req.ip })
-    res.json({ ok: true })
-  } catch (err) {
-    console.error('吊销 API Key 失败', err)
-    res.status(500).json({ error: err.message })
-  }
+// API Key / Webhook 路由已抽到 routes/credentials.js，依赖显式注入。
+// 注册位置与原内联定义一致，中间件顺序（requireAuth 在 requireAuth 总闸门之后）不变。
+require('./routes/credentials').registerCredentialRoutes(app, {
+  requireAuth,
+  createApiKey, listApiKeys, revokeApiKey,
+  recordAudit,
+  WEBHOOK_EVENTS, addWebhook, listWebhooks, deleteWebhook
 })
 
 // ============ OpenAI 兼容端点 ============
@@ -2457,48 +2428,6 @@ app.post('/v1/chat/completions', requireAuth, compatRateLimit, async (req, res) 
   }
 })
 
-// ============ Webhook 管理 ============
-// 与 API Key 同一原则：管理操作只许 session 凭证（浏览器本人），
-// 否则泄露的 key 能改通知地址把事件导走，等于给攻击者开了一条数据外带通道。
-
-// 注册：secret 只在这一次响应里出现，接收方要拿它校验请求签名
-app.post('/api/webhooks', requireAuth, (req, res) => {
-  if (req.user.authType !== 'session') {
-    return res.status(403).json({ error: 'API Key 不能管理 Webhook，请在网页登录后操作' })
-  }
-  try {
-    const record = addWebhook(req.user.userId, req.body?.url, req.body?.events)
-    recordAudit({ userId: req.user.userId, actor: req.user.username, action: 'webhook.create', target: record.url, ip: req.ip })
-    res.json({ ok: true, ...record }) // id/url/events/secret
-  } catch (err) {
-    // assertSafeUrl 抛的都是给用户看的文案，400 而不是 500
-    res.status(400).json({ error: err.message })
-  }
-})
-
-// 列表：不含 secret（接收方自己持有），只看地址、订阅事件、状态
-app.get('/api/webhooks', requireAuth, (req, res) => {
-  if (req.user.authType !== 'session') {
-    return res.status(403).json({ error: 'API Key 不能管理 Webhook，请在网页登录后操作' })
-  }
-  res.json({ ok: true, data: listWebhooks(req.user.userId), events: WEBHOOK_EVENTS })
-})
-
-// 删除
-app.post('/api/webhooks/:id/delete', requireAuth, (req, res) => {
-  if (req.user.authType !== 'session') {
-    return res.status(403).json({ error: 'API Key 不能管理 Webhook，请在网页登录后操作' })
-  }
-  try {
-    const ok = deleteWebhook(req.user.userId, req.params.id)
-    if (!ok) return res.status(404).json({ error: 'Webhook 不存在' })
-    recordAudit({ userId: req.user.userId, actor: req.user.username, action: 'webhook.delete', target: req.params.id, ip: req.ip })
-    res.json({ ok: true })
-  } catch (err) {
-    res.status(500).json({ error: err.message })
-  }
-})
-
 // 审计查询：只返回自己的记录（管理员全局视图要等有了角色体系再做）
 app.get('/api/audit', (req, res) => {
   try {
@@ -2574,92 +2503,10 @@ app.use('/api/admin/tenants', requireAuth, requireAdmin, requireDefaultTenant, (
   next()
 }, tenantAdminRouter)
 
-// 用户列表：含每人用量汇总（JOIN 一次拿齐，前端管理页一屏看完）
-app.get('/api/admin/users', requireAuth, requireAdmin, (req, res) => {
-  if (req.user.authType !== 'session') return res.status(403).json({ error: '管理操作请用网页登录后进行' })
-  try {
-    // LEFT JOIN：没用过模型的人也要出现在列表里（内连接会把他们藏掉）
-    const rows = db.prepare(`
-      SELECT u.id, u.username, u.role, u.created_at AS createdAt, u.quota_daily AS quotaDaily,
-             u.disabled AS disabled, -- P2：前端「停用/启用」按钮的状态来源（db.js 第 4 次迁移追加的列）
-             COUNT(mu.run_id) AS runs,
-             COALESCE(SUM(mu.total_tokens), 0) AS totalTokens
-      FROM users u
-      LEFT JOIN model_usage mu ON mu.user_id = u.id
-      GROUP BY u.id
-      ORDER BY u.created_at ASC
-    `).all()
-    res.json({ ok: true, data: rows })
-  } catch (err) {
-    console.error('读取用户列表失败', err)
-    res.status(500).json({ error: err.message })
-  }
+// 管理员路由已抽到 routes/admin.js，依赖显式注入。
+require('./routes/admin').registerAdminRoutes(app, {
+  requireAuth, requireAdmin, db, setUserQuota, recordAudit
 })
-
-// 设置用户每日 Token 配额（P0 配额的管理入口）。
-// body: { quotaDaily: number | null } —— 数字 = 覆盖全局默认；null = 恢复跟全局走。
-// 只许 session：admin 的 API key 管不了配额（key 泄露不能变成"改别人限额"的钥匙）。
-app.patch('/api/admin/users/:id/quota', requireAuth, requireAdmin, (req, res) => {
-  if (req.user.authType !== 'session') return res.status(403).json({ error: '管理操作请用网页登录后进行' })
-  try {
-    const { quotaDaily } = req.body || {}
-    if (quotaDaily !== null && quotaDaily !== undefined && (!Number.isFinite(Number(quotaDaily)) || Number(quotaDaily) < 0)) {
-      return res.status(400).json({ error: 'quotaDaily 必须是非负数字或 null（null = 跟全局默认）' })
-    }
-    const ok = setUserQuota(req.params.id, quotaDaily)
-    if (!ok) return res.status(404).json({ error: '用户不存在' })
-    recordAudit({
-      userId: req.user.userId, actor: req.user.username, action: 'admin.set_quota',
-      target: req.params.id, detail: { quotaDaily: quotaDaily ?? null }
-    })
-    res.json({ ok: true, quotaDaily: quotaDaily ?? null })
-  } catch (err) {
-    console.error('设置配额失败', err)
-    res.status(400).json({ error: err.message })
-  }
-})
-
-// 全局审计：admin 看所有人的记录（对比 /api/audit 只看自己）。
-// 不复用 listAudit：它的 WHERE 是 user_id = ?（传 null 恒假）+ actor 匹配，
-// 语义就是"查某个人"，硬塞 null 会静默返回空列表——宁可这里写一条明确的 SQL。
-app.get('/api/admin/audit', requireAuth, requireAdmin, (req, res) => {
-  if (req.user.authType !== 'session') return res.status(403).json({ error: '管理操作请用网页登录后进行' })
-  try {
-    const n = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200)
-    const data = db.prepare(`
-      SELECT id, user_id AS userId, actor, action, target, detail, ip, created_at AS createdAt
-      FROM audit_log ORDER BY created_at DESC, id DESC LIMIT ?
-    `).all(n)
-    res.json({ ok: true, data })
-  } catch (err) {
-    console.error('读取全局审计失败', err)
-    res.status(500).json({ error: err.message })
-  }
-})
-
-// 全局用量汇总：全体 token 消耗 + 按模型拆分（成本视角从"人"切到"账"）
-app.get('/api/admin/usage', requireAuth, requireAdmin, (req, res) => {
-  if (req.user.authType !== 'session') return res.status(403).json({ error: '管理操作请用网页登录后进行' })
-  try {
-    const totals = db.prepare(`
-      SELECT COUNT(*) AS runs, COALESCE(SUM(input_tokens), 0) AS inputTokens,
-             COALESCE(SUM(output_tokens), 0) AS outputTokens,
-             COALESCE(SUM(total_tokens), 0) AS totalTokens
-      FROM model_usage
-    `).get()
-    const byModel = db.prepare(`
-      SELECT model, COUNT(*) AS runs,
-             COALESCE(SUM(input_tokens), 0) AS inputTokens,
-             COALESCE(SUM(output_tokens), 0) AS outputTokens
-      FROM model_usage GROUP BY model ORDER BY SUM(total_tokens) DESC
-    `).all()
-    res.json({ ok: true, totals, byModel })
-  } catch (err) {
-    console.error('读取全局用量失败', err)
-    res.status(500).json({ error: err.message })
-  }
-})
-
 // 候选人列表：前端候选人表格的数据源
 // 与 listCandidates 工具读的是同一份数据，但两个出口的用途不同——
 //   工具 → 拼成一段文案给模型读；这里 → 结构化字段给表格渲染和筛选
