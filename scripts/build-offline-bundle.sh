@@ -199,6 +199,7 @@ cp "$ROOT/LICENSE"                        "$BUNDLE_DIR/LICENSE"
 cp "$ROOT/CHANGELOG.md"                   "$BUNDLE_DIR/CHANGELOG.md"
 cp "$ROOT/docs/操作手册.md"                "$BUNDLE_DIR/docs/操作手册.md"
 cp "$ROOT/docs/离线包演练记录.md"          "$BUNDLE_DIR/docs/离线包演练记录.md"
+cp "$ROOT/docs/开发与打包指南.md"          "$BUNDLE_DIR/docs/开发与打包指南.md"
 cp "$ROOT/docs/legal/"*.md                "$BUNDLE_DIR/docs/legal/"
 echo ""
 
@@ -284,6 +285,9 @@ cat > "$BUNDLE_DIR/验收检查.command" <<'EOF'
 cd "$(dirname "$0")" || exit 1
 exec bash ./install.sh --check "$@"
 EOF
+# 查数据库工具：容器里没装 sqlite3 CLI，这个脚本用 Node 内置模块只读查库。
+# 本机（Lima）与客户 Linux 通用；只读无写路径，给客户运维看数据用。
+cp "$ROOT/scripts/查数据库.command" "$BUNDLE_DIR/查数据库.command"
 cat > "$BUNDLE_DIR/使用说明.txt" <<'EOF'
 AI-Server 离线安装包 · 使用说明
 ================================
@@ -295,6 +299,8 @@ AI-Server 离线安装包 · 使用说明
 2) 按提示回答两个问题（模型接官方还是内网网关、管理员账号），密码自动生成，
    其余步骤全自动。屏幕底部出现「全部验收项通过」即安装成功。
 3) 随时复核：双击「验收检查.command」或执行  bash install.sh --check
+4) 看数据：双击「查数据库.command」，菜单式只读查看对话记录/账号/记忆/用量/审计，
+   也可以把库拷出来用 Navicat 看（脚本第 9 项）。
 
 配内网网关（模型走客户自己的大模型服务）：
   真实客户机：按 docs/操作手册.md 第 6.2 节改 .env 后重启容器。
@@ -305,7 +311,7 @@ AI-Server 离线安装包 · 使用说明
 前置条件：客户机已安装 Docker 且 daemon 正在运行。本包不包含 Docker 安装程序。
 详细手册见 docs/操作手册.md；安装结果见安装后生成的 INSTALL-REPORT.txt。
 EOF
-chmod +x "$BUNDLE_DIR/install.sh" "$BUNDLE_DIR/一键安装.command" "$BUNDLE_DIR/验收检查.command"
+chmod +x "$BUNDLE_DIR/install.sh" "$BUNDLE_DIR/一键安装.command" "$BUNDLE_DIR/验收检查.command" "$BUNDLE_DIR/查数据库.command"
 echo ""
 
 # ---------- 5) 写构建信息 + 生成 SHA256SUMS ----------
