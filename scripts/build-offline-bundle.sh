@@ -4,6 +4,10 @@ set -euo pipefail
 # build-offline-bundle.sh —— 产出可搬运到客户内网的「离线安装包」
 # ============================================================================
 # 产物目录：output/offline-bundle-<YYYYMMDD>/
+#   ├── 一键安装.command    macOS 双击入口（自动 cd 到包目录后调用 install.sh）
+#   ├── 验收检查.command    安装后随时双击复核（install.sh --check）
+#   ├── install.sh          一键安装主脚本：环境自检→校验→导入→配置→启动→自动验收
+#   ├── 使用说明.txt        给客户看的三行入口说明
 #   ├── image.tar.gz        docker save | gzip 出来的完整镜像（含 web/dist + server + 模型缓存）
 #   ├── docker-compose.yml  交付用编排文件（从 deploy/ 复制，路径与镜像名已对齐）
 #   ├── .env.example        环境变量模板（客户机据此生成 .env，绝不随包分发真实密钥）
@@ -180,6 +184,11 @@ echo ""
 # 同日重跑时先清掉旧的两个文档子目录，避免上一轮残留文件混进 SHA256SUMS。
 echo "[4/5] 复制交付配置、协议与文档 …"
 rm -rf "$BUNDLE_DIR/docs" "$BUNDLE_DIR/templates"
+# ⚠️ 同日重跑必须清掉「客户机现场才会生成」的文件：演练时有人在包目录里生成过
+# 带真实密钥的 .env，若不清理，重打包会把它算进 SHA256SUMS 一起交给下一个客户，
+# 而且校验全部 OK —— 这是最危险的一类泄漏（看起来完全正常）。
+rm -f "$BUNDLE_DIR"/.env "$BUNDLE_DIR"/.env.bak-* \
+      "$BUNDLE_DIR/INSTALL-REPORT.txt" "$BUNDLE_DIR/.install-health.json.tmp"
 mkdir -p "$BUNDLE_DIR/docs/legal" "$BUNDLE_DIR/templates"
 cp "$ROOT/deploy/docker-compose.yml"      "$BUNDLE_DIR/docker-compose.yml"
 cp "$ROOT/deploy/.env.example"            "$BUNDLE_DIR/.env.example"
@@ -191,6 +200,38 @@ cp "$ROOT/CHANGELOG.md"                   "$BUNDLE_DIR/CHANGELOG.md"
 cp "$ROOT/docs/操作手册.md"                "$BUNDLE_DIR/docs/操作手册.md"
 cp "$ROOT/docs/离线包演练记录.md"          "$BUNDLE_DIR/docs/离线包演练记录.md"
 cp "$ROOT/docs/legal/"*.md                "$BUNDLE_DIR/docs/legal/"
+echo ""
+
+# 一键安装入口放在第 5 步 SHA256SUMS 之前：校验和必须覆盖脚本与双击入口，
+# 否则客户拿到一个被换过的 install.sh 也能通过完整性检查，等于白做校验。
+echo "[4.5/5] 打入一键安装脚本与双击入口 …"
+cp "$ROOT/scripts/install-offline.sh" "$BUNDLE_DIR/install.sh"
+cat > "$BUNDLE_DIR/一键安装.command" <<'EOF'
+#!/usr/bin/env bash
+# 双击入口：Finder 双击时 cwd 可能是用户主目录，必须先回到包目录。
+cd "$(dirname "$0")" || exit 1
+exec bash ./install.sh "$@"
+EOF
+cat > "$BUNDLE_DIR/验收检查.command" <<'EOF'
+#!/usr/bin/env bash
+# 双击入口：只做验收，不改配置、不动容器。
+cd "$(dirname "$0")" || exit 1
+exec bash ./install.sh --check "$@"
+EOF
+cat > "$BUNDLE_DIR/使用说明.txt" <<'EOF'
+AI-Server 离线安装包 · 使用说明
+================================
+
+1) macOS：双击「一键安装.command」；Linux：在本目录执行  bash install.sh
+   （Windows：请在 Git Bash / WSL 中执行  bash install.sh）
+2) 按提示回答两个问题（模型接官方还是内网网关、管理员账号），密码自动生成，
+   其余步骤全自动。屏幕底部出现「全部验收项通过」即安装成功。
+3) 随时复核：双击「验收检查.command」或执行  bash install.sh --check
+
+前置条件：客户机已安装 Docker 且 daemon 正在运行。本包不包含 Docker 安装程序。
+详细手册见 docs/操作手册.md；安装结果见安装后生成的 INSTALL-REPORT.txt。
+EOF
+chmod +x "$BUNDLE_DIR/install.sh" "$BUNDLE_DIR/一键安装.command" "$BUNDLE_DIR/验收检查.command"
 echo ""
 
 # ---------- 5) 写构建信息 + 生成 SHA256SUMS ----------
@@ -207,6 +248,8 @@ AI-Server 离线镜像构建信息
 构建时间    : $(date '+%Y-%m-%d %H:%M:%S %z')
 镜像标签    : ${TAG} / ${LATEST}
 
+一键安装    : macOS 双击「一键安装.command」，Linux 执行 bash install.sh
+              脚本会自动校验本文件的架构声明，不匹配时直接拒绝安装。
 客户机自检  : uname -m
   x86_64        -> 本包可用（linux/amd64）
   aarch64/arm64 -> 本包不可用，请索取 TARGET_PLATFORM=linux/arm64 重新打的包
@@ -236,12 +279,18 @@ echo ""
 echo "   文件清单："
 ls -lah "$BUNDLE_DIR"
 echo ""
-echo "   客户机部署步骤（同样需要已安装 docker 且 daemon 已启动）："
+echo "   客户机一键安装（前置：已安装 docker 且 daemon 已启动）："
+echo "     macOS：双击「一键安装.command」；Linux：bash install.sh"
+echo "     脚本自动完成：架构核对 → SHA256 校验 → 镜像导入 → 现场生成 .env →"
+echo "     compose 启动 → 容器/health/前端/网关自动验收 → 写 INSTALL-REPORT.txt。"
+echo "     复核：bash install.sh --check（或双击「验收检查.command」）"
+echo ""
+echo "   手工备用流程（一键脚本不可用时才用，顺序不可颠倒）："
 echo "     0) 核对架构　：uname -m；本包为 ${TARGET_PLATFORM}，字段详见 BUILD-INFO.txt"
-echo "     1) 校验完整性：cd $(basename "$BUNDLE_DIR") && sha256sum -c SHA256SUMS"
+echo "     1) 校验完整性：cd $(basename "$BUNDLE_DIR") && shasum -a 256 -c SHA256SUMS"
 echo "     2) 导入镜像　：docker load -i image.tar.gz"
 echo "     3) 生成配置　：参考包内 .env.example 在同目录生成 .env，填入真实密钥"
-echo "     4) 启动服务　：docker compose -f docker-compose.yml --env-file .env up -d"
+echo "     4) 启动服务　：docker compose -f docker-compose.yml --env-file .env up -d --no-build"
 echo "        （镜像已导入，切勿加 --build：离线包内没有源码，重新构建必然失败）"
 echo "     5) 浏览器访问：http://<服务器IP>:3000"
 echo "     6) 可选换品牌：把 templates/branding.example.json 改成 branding.json 放进数据卷，重启即生效"

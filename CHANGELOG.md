@@ -10,6 +10,22 @@
 
 ### 新增
 
+- **假内网网关演练工具**：新增 `scripts/fake-internal-gateway.mjs`（仅仓库内，
+  不进客户交付包），扮演客户 OpenAI 兼容内网网关，同时支持流式/非流式响应并把
+  每次调用的模型名写日志。用于演练 #4「网关接通后的真实 AI 对话」——实测一次对话
+  打网关两次、模型名分别是 `MODEL_REASONING`（流式主对话）与 `MODEL_JUDGE`（非流式记忆
+  判断），均未回落官方默认名。
+
+- **离线包一键安装 + 自动验收**：新增 `scripts/install-offline.sh`，随包打成
+  `install.sh`，并附 macOS 双击入口 `一键安装.command`、复核入口 `验收检查.command`
+  与 `使用说明.txt`。客户只需运行一个入口，脚本自动完成：环境自检（Docker/daemon/
+  CPU 架构/compose）→ `SHA256SUMS` 完整性校验 → 镜像导入 → 现场生成 `.env`
+  （强随机密码与签名密钥本地生成）→ `compose up -d --no-build` → 自动验收
+  （容器 healthy + `/api/health` ok/ready + 前端 200 + 内网网关探测）→ 写
+  `INSTALL-REPORT.txt`。支持 `--check`（只验收）、`--force`（重配重装）、
+  `--non-interactive`（批量交付）。失败时打印中文原因、容器日志尾部与排障命令。
+  Docker 本身不在安装包内（客户机前置条件），架构不匹配直接拒绝安装。
+
 - **场景插件化：底座与业务解耦，换场景不用重装底座**：
   - 新增 `server/scenario-registry.js` 场景注册表：业务字段名、允许的文档类型、
     必填业务 id、实体/参照字段全部由场景声明，检索层改为白名单驱动
@@ -44,6 +60,19 @@
     拦截，真权限在服务端 `requireDefaultTenant`。
 
 ### 修复
+
+- **空 `DEEPSEEK_API_KEY` 的文档说法与实际行为相反**：`.env.example` 与 `setup.mjs`
+  都写「留空服务可启动，只是聊天不可用」，但 `bootstrap.js` 的启动自检遇到空 Key
+  直接 `process.exit(1)`，容器反复重启。一键安装实测踩到并等满 180 秒才报 unhealthy。
+  现改为：安装脚本写 `.env` 前就拦住空 Key（网关无鉴权可用 `sk-gateway-local` 占位），
+  验收循环检测容器 `exited/restarting` 立即失败，模板与向导文案同步纠正。
+
+- **同日重打包会把演练现场的真实 `.env` 打进交付包**：包目录曾残留带
+  `DEEPSEEK_API_KEY` / `ADMIN_PASSWORD` / `IMAGE_SIGN_SECRET` 的 `.env`，
+  构建脚本只清 `docs/`、`templates/`，重跑时把它一并算进 `SHA256SUMS`，
+  客户拿到后校验全绿却带着上一家的密钥。`build-offline-bundle.sh` 现显式清理
+  `.env` / `.env.bak-*` / `INSTALL-REPORT.txt` / 临时 health 文件；
+  一键脚本遇到「有 `.env` 但没有安装报告」也会提示核对是否为上游残留。
 
 - **合同审查的反幻觉机制差点是假的**：`verifyEvidence` 原做「归一化后 includes 完全相等」，
   模型摘录句子时会补句号（原文为逗号），导致真证据被判为「无法在原文核实」而强制降为 0 分；

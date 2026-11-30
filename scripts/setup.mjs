@@ -247,11 +247,12 @@ async function main() {
   // 校验必须先于备份与写文件：失败时不留下任何半成品（包括备份）。
   validate(config)
 
-  // 留空 DEEPSEEK_API_KEY 是允许的（例如先把服务跑起来验证页面），但必须明确警告：
-  // 缺了它 AI 聊天功能不可用，index.js 启动期也有显式校验。
+  // 旧文案说「留空服务可启动」是错的：bootstrap.js 的 checkConfig 遇到空 Key
+  // 会 process.exit(1)，容器反复重启。这里如实警告，别让人照着错误提示排障。
   if (!config.apiKey) {
-    console.warn('\n⚠️ 警告：DEEPSEEK_API_KEY 为空。服务可启动但 AI 聊天功能不可用；')
-    console.warn('   正式部署前请编辑 deploy/.env 填入真实 Key，再 docker compose up -d --build。\n')
+    console.warn('\n⚠️ 警告：DEEPSEEK_API_KEY 为空，启动自检会直接拒绝服务（容器反复重启）。')
+    console.warn('   请先编辑 deploy/.env 填入真实 Key（网关场景填网关 Key，无鉴权可用 sk-gateway-local），')
+    console.warn('   再启动容器；这里生成的配置目前还不能用于正式部署。\n')
   }
 
   // 覆盖前备份：旧 .env 可能正被线上容器使用，直接覆盖会丢密钥且无法回滚。
