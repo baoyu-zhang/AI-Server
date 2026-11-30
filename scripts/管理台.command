@@ -228,11 +228,39 @@ show_menu() {
   echo "  0) 退出"
 }
 
+# ---------- macOS 图形按钮界面（双击时优先弹出，点按钮选操作） ----------
+GUI=0
+if [ "$(uname)" = "Darwin" ] && command -v osascript >/dev/null 2>&1 && [ -t 0 ]; then
+  if osascript -e 'return "ok"' >/dev/null 2>&1; then
+    GUI=1
+    info "检测到 macOS 桌面：将以图形按钮方式选择操作（取消按钮=退出）"
+    sleep 1
+  fi
+fi
+gui_pick() { # 弹出原生选择框，返回编号文本；取消返回空
+  osascript <<'OSA' 2>/dev/null
+set L to {"① 初次部署 / 重新安装", "② 升级到新版本包（自动校验→备份→回滚点）", "③ 验收复核", "④ 立即备份", "⑤ 查看备份列表 / 校验备份", "⑥ 从备份恢复（危险，会覆盖数据）", "⑦ 一键回滚到升级前（危险）", "⑧ 查看数据库（只读）", "⑨ 服务状态与健康检查", "⑩ 查看最近日志", "⑪ 重启服务", "⑫ 配置内网模型网关", "⑬ 换品牌 / 安装许可", "— 退出管理台 —"}
+set R to choose from list L with title "AI-Server 管理台" with prompt "点选要执行的操作，再点「执 行」。执行结果会显示在后面的终端窗口里。" default items {"⑨ 服务状态与健康检查"} OK button name "执 行" cancel button name "退 出"
+if R is false then return ""
+set v to item 1 of R
+repeat with i from 1 to count of L
+  if v is item i of L then return i as text
+end repeat
+return ""
+OSA
+}
+
 # ---------- 主循环 ----------
 while true; do
-  show_menu
-  read -rp "请输入编号: " ch
-  echo
+  if [ "$GUI" = 1 ]; then
+    ch="$(gui_pick)"
+    [ -z "${ch:-}" ] && { printf "再见\n"; break; }
+    echo
+  else
+    show_menu
+    read -rp "请输入编号: " ch
+    echo
+  fi
   case "${ch:-}" in
     1) act_install ;;
     2) act_upgrade ;;
