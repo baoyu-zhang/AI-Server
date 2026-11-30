@@ -108,7 +108,7 @@ echo "=== 开始构建离线安装包 ==="
 echo "   仓库根　：$ROOT"
 echo "   产物目录：$BUNDLE_DIR"
 echo "   镜像标签：$TAG / $LATEST"
-echo "   目标架构：$TARGET_PLATFORM（构建机：$HOST_ARCH）"
+echo "   目标架构：${TARGET_PLATFORM}（构建机：${HOST_ARCH}）"
 echo ""
 
 # 交叉构建提醒：目标架构与构建机不一致时要靠 QEMU 指令模拟执行 RUN 指令。
