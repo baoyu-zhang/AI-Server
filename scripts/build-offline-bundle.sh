@@ -210,6 +210,72 @@ cat > "$BUNDLE_DIR/一键安装.command" <<'EOF'
 #!/usr/bin/env bash
 # 双击入口：Finder 双击时 cwd 可能是用户主目录，必须先回到包目录。
 cd "$(dirname "$0")" || exit 1
+
+# ---------------------------------------------------------------------------
+# 本机（Mac + Lima VM）自动适配：
+# 真实客户机装了 Docker，docker info 直接通过 → 整段跳过，行为与以前完全一致。
+# 这台 Mac 没装 Docker Desktop、daemon 在 Lima VM 里 → docker info 失败，
+# 此时自动做三件事再装：① docker 指向 VM daemon ② 重建 VM 内 socket 软链
+# ③ 建 3000 端口转发（install.sh 的验收 curl 127.0.0.1:3000 要靠它）。
+# 这样客户和本机都双击同一个「一键安装.command」，不用记点哪个。
+# ---------------------------------------------------------------------------
+if ! docker info >/dev/null 2>&1; then
+  LIMA_HOME_DIR="${LIMA_HOME_DIR:-/tmp/lima-home}"
+  VM_NAME="${VM_NAME:-docker-client2}"
+  export LIMA_HOME="$LIMA_HOME_DIR"
+  LIMACTL="$(command -v limactl || true)"
+
+  if [ -n "$LIMACTL" ] && [ -d "$LIMA_HOME_DIR/$VM_NAME" ]; then
+    echo "==> 检测到本机 Lima 演练环境，自动适配 Docker …"
+
+    # VM 没起就后台拉起（limactl start 会卡在 rootless 探针，放后台，等 socket 出现即可）
+    STATUS="$($LIMACTL list "$VM_NAME" --format '{{.Status}}' 2>/dev/null || true)"
+    if ! printf '%s' "$STATUS" | grep -qi running; then
+      echo "    VM 未运行，正在启动 …"
+      ( LIMA_HOME="$LIMA_HOME_DIR" "$LIMACTL" start "$VM_NAME" >/dev/null 2>&1 & )
+    fi
+    SOCK="$LIMA_HOME_DIR/$VM_NAME/sock/docker.sock"
+    CFG="$LIMA_HOME_DIR/$VM_NAME/ssh.config"
+    for i in $(seq 1 60); do
+      STATUS="$($LIMACTL list "$VM_NAME" --format '{{.Status}}' 2>/dev/null || true)"
+      printf '%s' "$STATUS" | grep -qi running && [ -S "$SOCK" ] && break
+      sleep 2
+    done
+
+    DOCKER_BIN="$(command -v docker || echo "$HOME/.local/bin/docker")"
+    export DOCKER_HOST="unix://$SOCK"
+    # VM 重启后 /run/user/501/docker.sock 软链会丢，重建
+    if ! "$DOCKER_BIN" info >/dev/null 2>&1; then
+      $LIMACTL shell "$VM_NAME" sudo bash -c 'mkdir -p /run/user/501; ln -sf /var/run/docker.sock /run/user/501/docker.sock' >/dev/null 2>&1 || true
+      sleep 1
+    fi
+    if ! "$DOCKER_BIN" info >/dev/null 2>&1; then
+      echo ""
+      echo "❌ 本机 Lima VM 的 Docker daemon 仍无法连接。"
+      echo "   请在终端执行：LIMA_HOME=$LIMA_HOME_DIR limactl shell $VM_NAME sudo systemctl restart docker"
+      exit 1
+    fi
+    echo "    ✅ Docker daemon 已就绪"
+
+    # 端口转发 Mac 3000 → VM 3000
+    if ! lsof -nP -iTCP:3000 -sTCP:LISTEN >/dev/null 2>&1; then
+      if [ -f "$CFG" ]; then
+        ssh -F "$CFG" -N -L 3000:127.0.0.1:3000 -o ExitOnForwardFailure=yes "lima-$VM_NAME" \
+          >"$LIMA_HOME_DIR/$VM_NAME/portforward-3000.log" 2>&1 &
+        for i in 1 2 3 4 5 6 7 8; do
+          lsof -nP -iTCP:3000 -sTCP:LISTEN >/dev/null 2>&1 && break
+          sleep 1
+        done
+      fi
+      lsof -nP -iTCP:3000 -sTCP:LISTEN >/dev/null 2>&1 || {
+        echo "❌ 端口转发建立失败，详见 $LIMA_HOME_DIR/$VM_NAME/portforward-3000.log"
+        exit 1
+      }
+    fi
+    echo "    ✅ 端口转发就绪（Mac 3000 → VM 3000）"
+  fi
+fi
+
 exec bash ./install.sh "$@"
 EOF
 cat > "$BUNDLE_DIR/验收检查.command" <<'EOF'
@@ -224,9 +290,17 @@ AI-Server 离线安装包 · 使用说明
 
 1) macOS：双击「一键安装.command」；Linux：在本目录执行  bash install.sh
    （Windows：请在 Git Bash / WSL 中执行  bash install.sh）
+   入口会自动识别环境：客户机 Docker 正常就直接装；开发机 Mac 没装 Docker Desktop
+   但跑了 Lima VM 时，会自动把 docker 指向 VM 并建端口转发，同一个入口照样装成。
 2) 按提示回答两个问题（模型接官方还是内网网关、管理员账号），密码自动生成，
    其余步骤全自动。屏幕底部出现「全部验收项通过」即安装成功。
 3) 随时复核：双击「验收检查.command」或执行  bash install.sh --check
+
+配内网网关（模型走客户自己的大模型服务）：
+  真实客户机：按 docs/操作手册.md 第 6.2 节改 .env 后重启容器。
+  本机 Mac 演练：双击「配置网关.command」，网关跑在 Mac 上时地址填
+  http://192.168.5.2:9999/v1（不能填 127.0.0.1，那是容器自己）；
+  脚本会自动重启容器并发一条真实对话验证网关是否通。
 
 前置条件：客户机已安装 Docker 且 daemon 正在运行。本包不包含 Docker 安装程序。
 详细手册见 docs/操作手册.md；安装结果见安装后生成的 INSTALL-REPORT.txt。
