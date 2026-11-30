@@ -286,32 +286,37 @@ cd "$(dirname "$0")" || exit 1
 exec bash ./install.sh --check "$@"
 EOF
 # 查数据库工具：容器里没装 sqlite3 CLI，这个脚本用 Node 内置模块只读查库。
+# 管理台：所有日常操作的统一入口（安装/升级/备份/恢复/查库/网关/日志）。
 # 本机（Lima）与客户 Linux 通用；只读无写路径，给客户运维看数据用。
 cp "$ROOT/scripts/查数据库.command" "$BUNDLE_DIR/查数据库.command"
+cp "$ROOT/scripts/管理台.command"  "$BUNDLE_DIR/管理台.command"
 cat > "$BUNDLE_DIR/使用说明.txt" <<'EOF'
 AI-Server 离线安装包 · 使用说明
 ================================
 
-1) macOS：双击「一键安装.command」；Linux：在本目录执行  bash install.sh
-   （Windows：请在 Git Bash / WSL 中执行  bash install.sh）
-   入口会自动识别环境：客户机 Docker 正常就直接装；开发机 Mac 没装 Docker Desktop
-   但跑了 Lima VM 时，会自动把 docker 指向 VM 并建端口转发，同一个入口照样装成。
-2) 按提示回答两个问题（模型接官方还是内网网关、管理员账号），密码自动生成，
-   其余步骤全自动。屏幕底部出现「全部验收项通过」即安装成功。
-3) 随时复核：双击「验收检查.command」或执行  bash install.sh --check
-4) 看数据：双击「查数据库.command」，菜单式只读查看对话记录/账号/记忆/用量/审计，
-   也可以把库拷出来用 Navicat 看（脚本第 9 项）。
+★ 一切日常操作都从「管理台.command」开始（双击或 bash 管理台.command）★
+它把安装、升级、备份、恢复、查库、网关、日志、重启全部收进一个菜单，
+内部自动完成 docker 探测与环境适配，不需要记其他脚本的用法。
 
-配内网网关（模型走客户自己的大模型服务）：
-  真实客户机：按 docs/操作手册.md 第 6.2 节改 .env 后重启容器。
-  本机 Mac 演练：双击「配置网关.command」，网关跑在 Mac 上时地址填
-  http://192.168.5.2:9999/v1（不能填 127.0.0.1，那是容器自己）；
-  脚本会自动重启容器并发一条真实对话验证网关是否通。
+场景 → 入口速查
+──────────────────────────────────────────────
+初次部署    管理台 → 1（或直接双击「一键安装.command」，效果相同）
+升级新版本  先把新包文件覆盖到本目录（保留 .env / INSTALL-REPORT.txt），
+            然后管理台 → 2（自动校验→自动备份→导入镜像→重建→自动验收）
+验收复核    管理台 → 3（或双击「验收检查.command」）
+日常备份    管理台 → 4（整卷快照，保留最近 7 组；请定期外送异地保存）
+恢复数据    管理台 → 6（覆盖现有数据，需输入 YES 确认）
+看数据      管理台 → 7（只读菜单；也可把库拷出来用 Navicat）
+改模型网关  管理台 → 11（改 .env + 自动重启，旧值自动备份）
+换品牌/许可 管理台 → 12（无需重建镜像）
+服务状态    管理台 → 8    日志：→ 9    重启：→ 10
+──────────────────────────────────────────────
 
 前置条件：客户机已安装 Docker 且 daemon 正在运行。本包不包含 Docker 安装程序。
-详细手册见 docs/操作手册.md；安装结果见安装后生成的 INSTALL-REPORT.txt。
+详细手册见 docs/操作手册.md；开发与打包见 docs/开发与打包指南.md；
+安装结果见安装后生成的 INSTALL-REPORT.txt。
 EOF
-chmod +x "$BUNDLE_DIR/install.sh" "$BUNDLE_DIR/一键安装.command" "$BUNDLE_DIR/验收检查.command" "$BUNDLE_DIR/查数据库.command"
+chmod +x "$BUNDLE_DIR/install.sh" "$BUNDLE_DIR/一键安装.command" "$BUNDLE_DIR/验收检查.command" "$BUNDLE_DIR/查数据库.command" "$BUNDLE_DIR/管理台.command"
 echo ""
 
 # ---------- 5) 写构建信息 + 生成 SHA256SUMS ----------
