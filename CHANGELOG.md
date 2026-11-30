@@ -10,6 +10,12 @@
 
 ### 新增
 
+- **本机双击配置内网网关**：新增 `scripts/配置网关.command`（演练/本机用，不进客户交付流程）。
+  双击引导填网关地址/Key/四个模型名，只改 `.env` 网关字段（账号/密码/密钥/数据不动），
+  重启容器后验接入点并发真实对话确认网关通。本机特有：网关跑在 Mac 上时地址填
+  `192.168.5.2:<端口>/v1`（VM default 路由=Mac），不能填 127.0.0.1（容器自己）。
+  实测接入点 custom + 对话两次调用（MODEL_REASONING 流式 / MODEL_JUDGE 非流式）全过。
+  支持 GW_URL/GW_KEY/GW_MODEL_* 环境变量非交互预填。
 - **开发机 Mac 本机一键安装入口**：新增 `scripts/本机一键安装.command`（演练用，
   不进客户交付包）。本机无 Docker Desktop 时，双击自动把 docker 指向 Lima VM daemon、
   重建 socket 软链、用 Lima 的 ssh.config 建 3000 端口转发，再调用包内 install.sh。
