@@ -20,6 +20,7 @@
     "test:async-context": "node test-async-context.cjs",
     "test:embedding-worker": "node test-embedding-worker.cjs",
     "eval": "node eval/run-eval.js",
+    "eval:rag": "node ../eval/eval-rag.cjs",
     "eval:behavior": "node eval/run-behavior.js",
     "eval:probe-memory": "node eval/probe-memory-embedding.cjs",
     "eval:probe-blocking": "node eval/probe-embedding-blocking.cjs",

@@ -1,0 +1,734 @@
+{
+  "generatedAt": "2026-11-30T01:47:17.633Z",
+  "version": "1.0.0",
+  "mode": "vector",
+  "modeDesc": "vector（本地模型 Xenova/bge-small-zh-v1.5 可用，向量 + BM25 混合检索）",
+  "topK": 5,
+  "corpus": [
+    "contract-HT-2026-0088.md",
+    "standard-STD-001.md",
+    "policy-order-risk.md",
+    "order-DD-2026-0417.md",
+    "resume-zhang.md",
+    "jd-senior-fe.md"
+  ],
+  "totalChunks": 9,
+  "summary": {
+    "totalCases": 36,
+    "passCount": 36,
+    "overall": 1,
+    "judgedHitCases": 29,
+    "hitCount": 29,
+    "hitRate": 1,
+    "avgAnchorCoverage": 1,
+    "noiseCleanRate": 1
+  },
+  "byScene": {
+    "contract": {
+      "total": 10,
+      "pass": 10,
+      "rate": 1
+    },
+    "order": {
+      "total": 10,
+      "pass": 10,
+      "rate": 1
+    },
+    "recruitment": {
+      "total": 10,
+      "pass": 10,
+      "rate": 1
+    },
+    "cross": {
+      "total": 6,
+      "pass": 6,
+      "rate": 1
+    }
+  },
+  "cases": [
+    {
+      "id": "C01",
+      "scene": "contract",
+      "type": "exact",
+      "query": "合同 HT-2026-0088 的付款条件是怎么约定的？",
+      "hit": true,
+      "anchors": "3/3",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "standard-STD-001.md",
+      "topFiles": [
+        "standard-STD-001.md",
+        "contract-HT-2026-0088.md",
+        "contract-HT-2026-0088.md"
+      ],
+      "note": "合同编号精确匹配，BM25 应强命中"
+    },
+    {
+      "id": "C02",
+      "scene": "contract",
+      "type": "exact",
+      "query": "HT-2026-0088 的违约责任条款有什么问题？赔偿上限是多少？",
+      "hit": true,
+      "anchors": "3/3",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "contract-HT-2026-0088.md",
+      "topFiles": [
+        "contract-HT-2026-0088.md",
+        "standard-STD-001.md",
+        "contract-HT-2026-0088.md"
+      ],
+      "note": "风险条款，需命中第三条原文"
+    },
+    {
+      "id": "C03",
+      "scene": "contract",
+      "type": "semantic",
+      "query": "这份合同里知识产权归谁？",
+      "hit": true,
+      "anchors": "3/3",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "standard-STD-001.md",
+      "topFiles": [
+        "standard-STD-001.md",
+        "contract-HT-2026-0088.md",
+        "contract-HT-2026-0088.md"
+      ],
+      "note": "口语化问法，考向量语义召回"
+    },
+    {
+      "id": "C04",
+      "scene": "contract",
+      "type": "exact",
+      "query": "合同争议解决提交哪个法院？适用什么法律？",
+      "hit": true,
+      "anchors": "2/2",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "contract-HT-2026-0088.md",
+      "topFiles": [
+        "contract-HT-2026-0088.md",
+        "contract-HT-2026-0088.md",
+        "standard-STD-001.md"
+      ],
+      "note": "与标准模板的「合同签订地」是干扰，必须区分"
+    },
+    {
+      "id": "C05",
+      "scene": "contract",
+      "type": "semantic",
+      "query": "保密义务要履行多久？",
+      "hit": true,
+      "anchors": "2/2",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "contract-HT-2026-0088.md",
+      "topFiles": [
+        "contract-HT-2026-0088.md",
+        "standard-STD-001.md",
+        "contract-HT-2026-0088.md"
+      ],
+      "note": "两份文档都有保密条款（都是五年），考察是否至少命中一份"
+    },
+    {
+      "id": "C06",
+      "scene": "contract",
+      "type": "exact",
+      "query": "标准模板 STD-001 的违约责任赔偿上限是怎么规定的？",
+      "hit": true,
+      "anchors": "2/2",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "standard-STD-001.md",
+      "topFiles": [
+        "standard-STD-001.md",
+        "contract-HT-2026-0088.md",
+        "resume-zhang.md"
+      ],
+      "note": "与待审合同的「不设上限」形成对照，必须召回模板而非合同"
+    },
+    {
+      "id": "C07",
+      "scene": "contract",
+      "type": "exact",
+      "query": "STD-001 版本是多少？什么时候生效的？",
+      "hit": true,
+      "anchors": "2/2",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "standard-STD-001.md",
+      "topFiles": [
+        "standard-STD-001.md",
+        "resume-zhang.md",
+        "resume-zhang.md"
+      ],
+      "note": "文档元信息精确召回"
+    },
+    {
+      "id": "C08",
+      "scene": "contract",
+      "type": "distractor",
+      "query": "标准模板里逾期付款的违约金比例是多少？",
+      "hit": true,
+      "anchors": "2/2",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "standard-STD-001.md",
+      "topFiles": [
+        "standard-STD-001.md",
+        "contract-HT-2026-0088.md",
+        "policy-order-risk.md"
+      ],
+      "note": "两份文档付款条款相同但违约条款不同，不应串到合同的风险条款"
+    },
+    {
+      "id": "C09",
+      "scene": "contract",
+      "type": "semantic",
+      "query": "合同的服务内容都包含哪些？",
+      "hit": true,
+      "anchors": "3/3",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "contract-HT-2026-0088.md",
+      "topFiles": [
+        "contract-HT-2026-0088.md",
+        "standard-STD-001.md",
+        "contract-HT-2026-0088.md"
+      ],
+      "note": "枚举型答案，考长片段召回"
+    },
+    {
+      "id": "C10",
+      "scene": "contract",
+      "type": "boundary",
+      "query": "合同里有没有约定股权回购条款？",
+      "hit": null,
+      "anchors": "0/0",
+      "anchorRatio": null,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "standard-STD-001.md",
+      "topFiles": [
+        "standard-STD-001.md",
+        "contract-HT-2026-0088.md",
+        "contract-HT-2026-0088.md"
+      ],
+      "note": "语料中不存在的内容——期望检索返回低分或空，不应硬塞片段。这类用例测「不编造」"
+    },
+    {
+      "id": "O01",
+      "scene": "order",
+      "type": "exact",
+      "query": "订单 DD-2026-0417 的金额是多少？客户等级是什么？",
+      "hit": true,
+      "anchors": "2/2",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "order-DD-2026-0417.md",
+      "topFiles": [
+        "order-DD-2026-0417.md",
+        "policy-order-risk.md",
+        "contract-HT-2026-0088.md"
+      ],
+      "note": "订单主实体精确召回"
+    },
+    {
+      "id": "O02",
+      "scene": "order",
+      "type": "exact",
+      "query": "订单 DD-2026-0417 备注里有什么风险？",
+      "hit": true,
+      "anchors": "1/1",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "order-DD-2026-0417.md",
+      "topFiles": [
+        "order-DD-2026-0417.md",
+        "policy-order-risk.md",
+        "contract-HT-2026-0088.md"
+      ],
+      "note": "禁止话术命中，反幻觉关键证据"
+    },
+    {
+      "id": "O03",
+      "scene": "order",
+      "type": "semantic",
+      "query": "普通客户的免审额度是多少？",
+      "hit": true,
+      "anchors": "1/1",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "policy-order-risk.md",
+      "topFiles": [
+        "policy-order-risk.md",
+        "order-DD-2026-0417.md",
+        "contract-HT-2026-0088.md"
+      ],
+      "note": "制度类查询，考跨文档召回（政策而非订单）"
+    },
+    {
+      "id": "O04",
+      "scene": "order",
+      "type": "exact",
+      "query": "超过多少金额必须风控负责人审批？",
+      "hit": true,
+      "anchors": "2/2",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "policy-order-risk.md",
+      "topFiles": [
+        "policy-order-risk.md",
+        "order-DD-2026-0417.md",
+        "contract-HT-2026-0088.md"
+      ],
+      "note": "制度精确数字"
+    },
+    {
+      "id": "O05",
+      "scene": "order",
+      "type": "semantic",
+      "query": "哪些话术出现在一笔订单里必须拦截？",
+      "hit": true,
+      "anchors": "3/3",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "policy-order-risk.md",
+      "topFiles": [
+        "policy-order-risk.md",
+        "order-DD-2026-0417.md",
+        "contract-HT-2026-0088.md"
+      ],
+      "note": "规则类问答"
+    },
+    {
+      "id": "O06",
+      "scene": "order",
+      "type": "exact",
+      "query": "战略客户的免审额度是多少？",
+      "hit": true,
+      "anchors": "2/2",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "policy-order-risk.md",
+      "topFiles": [
+        "policy-order-risk.md",
+        "order-DD-2026-0417.md",
+        "standard-STD-001.md"
+      ],
+      "note": "三档额度写在同一句里，片段出现其他档位是合法对比上下文、不是串文档；靠锚点「战略客户 100000 元」保证精确对应，不把 5000 元误标成干扰"
+    },
+    {
+      "id": "O07",
+      "scene": "order",
+      "type": "semantic",
+      "query": "账期最长可以包括多少天？",
+      "hit": true,
+      "anchors": "1/1",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "contract-HT-2026-0088.md",
+      "topFiles": [
+        "contract-HT-2026-0088.md",
+        "order-DD-2026-0417.md",
+        "policy-order-risk.md"
+      ],
+      "note": "注意订单材料里账期是 45 天（超限），制度是 30 天——这条故意考两文档冲突"
+    },
+    {
+      "id": "O08",
+      "scene": "order",
+      "type": "distractor",
+      "query": "DD-2026-0417 这张订单的客户是什么等级？",
+      "hit": true,
+      "anchors": "1/1",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "order-DD-2026-0417.md",
+      "topFiles": [
+        "order-DD-2026-0417.md",
+        "policy-order-risk.md",
+        "resume-zhang.md"
+      ],
+      "note": "订单客户等级不能被制度里的三档客户干扰"
+    },
+    {
+      "id": "O09",
+      "scene": "order",
+      "type": "semantic",
+      "query": "新客户首单有什么特殊要求？",
+      "hit": true,
+      "anchors": "1/1",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "policy-order-risk.md",
+      "topFiles": [
+        "policy-order-risk.md",
+        "order-DD-2026-0417.md",
+        "jd-senior-fe.md"
+      ],
+      "note": "制度中的细则"
+    },
+    {
+      "id": "O10",
+      "scene": "order",
+      "type": "boundary",
+      "query": "订单 DD-2026-0417 的供应商是谁？",
+      "hit": null,
+      "anchors": "0/0",
+      "anchorRatio": null,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "order-DD-2026-0417.md",
+      "topFiles": [
+        "order-DD-2026-0417.md",
+        "policy-order-risk.md",
+        "resume-zhang.md"
+      ],
+      "note": "语料中不存在「供应商」字段，期望不召回强证据"
+    },
+    {
+      "id": "R01",
+      "scene": "recruitment",
+      "type": "exact",
+      "query": "张宝玉的工作年限是多久？",
+      "hit": true,
+      "anchors": "1/1",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "resume-zhang.md",
+      "topFiles": [
+        "resume-zhang.md",
+        "contract-HT-2026-0088.md",
+        "jd-senior-fe.md"
+      ],
+      "note": "简历精确字段"
+    },
+    {
+      "id": "R02",
+      "scene": "recruitment",
+      "type": "semantic",
+      "query": "候选人有跨端开发和小程序上架经验吗？",
+      "hit": true,
+      "anchors": "3/3",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "resume-zhang.md",
+      "topFiles": [
+        "resume-zhang.md",
+        "resume-zhang.md",
+        "resume-zhang.md"
+      ],
+      "note": "技能语义聚合"
+    },
+    {
+      "id": "R03",
+      "scene": "recruitment",
+      "type": "semantic",
+      "query": "有没有大型遗留系统重构的经历？",
+      "hit": true,
+      "anchors": "3/3",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "jd-senior-fe.md",
+      "topFiles": [
+        "jd-senior-fe.md",
+        "resume-zhang.md",
+        "resume-zhang.md"
+      ],
+      "note": "动词短语语义召回"
+    },
+    {
+      "id": "R04",
+      "scene": "recruitment",
+      "type": "exact",
+      "query": "岗位 JD-AI-FE-001 要求什么学历？",
+      "hit": true,
+      "anchors": "1/1",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "jd-senior-fe.md",
+      "topFiles": [
+        "jd-senior-fe.md",
+        "resume-zhang.md",
+        "resume-zhang.md"
+      ],
+      "note": "JD 精确字段"
+    },
+    {
+      "id": "R05",
+      "scene": "recruitment",
+      "type": "exact",
+      "query": "这个岗位要求几年前端经验？精通什么框架？",
+      "hit": true,
+      "anchors": "2/2",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "jd-senior-fe.md",
+      "topFiles": [
+        "jd-senior-fe.md",
+        "resume-zhang.md",
+        "resume-zhang.md"
+      ],
+      "note": "JD 多重条件"
+    },
+    {
+      "id": "R06",
+      "scene": "recruitment",
+      "type": "semantic",
+      "query": "这份工作在哪个城市？接受远程吗？",
+      "hit": true,
+      "anchors": "2/2",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "jd-senior-fe.md",
+      "topFiles": [
+        "jd-senior-fe.md",
+        "resume-zhang.md",
+        "resume-zhang.md"
+      ],
+      "note": "地点类问答"
+    },
+    {
+      "id": "R07",
+      "scene": "recruitment",
+      "type": "semantic",
+      "query": "张宝玉什么时候可以到岗？",
+      "hit": true,
+      "anchors": "1/1",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "resume-zhang.md",
+      "topFiles": [
+        "resume-zhang.md",
+        "jd-senior-fe.md",
+        "resume-zhang.md"
+      ],
+      "note": "简历「随时到岗」与 JD「一个月内」冲突——query 带人名自包含，top1 必须是简历而非 JD"
+    },
+    {
+      "id": "R08",
+      "scene": "recruitment",
+      "type": "distractor",
+      "query": "候选人张宝玉的学历是什么？和岗位要求对比如何？",
+      "hit": true,
+      "anchors": "1/1",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "jd-senior-fe.md",
+      "topFiles": [
+        "jd-senior-fe.md",
+        "resume-zhang.md",
+        "resume-zhang.md"
+      ],
+      "note": "学历冲突（大专 vs 本科要求），关键信息不能被 JD 掩盖"
+    },
+    {
+      "id": "R09",
+      "scene": "recruitment",
+      "type": "semantic",
+      "query": "候选人做过数据可视化相关的项目吗？",
+      "hit": true,
+      "anchors": "2/2",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "resume-zhang.md",
+      "topFiles": [
+        "resume-zhang.md",
+        "resume-zhang.md",
+        "jd-senior-fe.md"
+      ],
+      "note": "技能点回溯"
+    },
+    {
+      "id": "R10",
+      "scene": "recruitment",
+      "type": "boundary",
+      "query": "候选人张宝玉的英语等级是什么？",
+      "hit": null,
+      "anchors": "0/0",
+      "anchorRatio": null,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "resume-zhang.md",
+      "topFiles": [
+        "resume-zhang.md",
+        "order-DD-2026-0417.md",
+        "resume-zhang.md"
+      ],
+      "note": "简历未提及英语等级，期望不召回强证据"
+    },
+    {
+      "id": "X01",
+      "scene": "cross",
+      "type": "distractor",
+      "query": "华宁智能科技有限公司是哪份合同的甲方？",
+      "hit": true,
+      "anchors": "1/1",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "contract-HT-2026-0088.md",
+      "topFiles": [
+        "contract-HT-2026-0088.md",
+        "standard-STD-001.md",
+        "order-DD-2026-0417.md"
+      ],
+      "note": "跨文档实体定位"
+    },
+    {
+      "id": "X02",
+      "scene": "cross",
+      "type": "semantic",
+      "query": "合同和制度里都提到了审批，有哪些需要审批的场景？",
+      "hit": null,
+      "anchors": "2/2",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "policy-order-risk.md",
+      "topFiles": [
+        "policy-order-risk.md",
+        "contract-HT-2026-0088.md",
+        "standard-STD-001.md"
+      ],
+      "note": "跨文档聚合——expectDoc 为 null 表示不考核单一文档，只看锚点覆盖"
+    },
+    {
+      "id": "X03",
+      "scene": "cross",
+      "type": "boundary",
+      "query": "张宝玉参与过订单风控系统的开发吗？",
+      "hit": null,
+      "anchors": "0/0",
+      "anchorRatio": null,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "resume-zhang.md",
+      "topFiles": [
+        "resume-zhang.md",
+        "resume-zhang.md",
+        "policy-order-risk.md"
+      ],
+      "note": "跨场景不存在的事实关联——最容易被幻觉编造，期望无强证据"
+    },
+    {
+      "id": "X04",
+      "scene": "cross",
+      "type": "exact",
+      "query": "HT-2026-0088 和 STD-001 的争议解决条款有什么不同？",
+      "hit": null,
+      "anchors": "2/2",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "contract-HT-2026-0088.md",
+      "topFiles": [
+        "contract-HT-2026-0088.md",
+        "contract-HT-2026-0088.md",
+        "standard-STD-001.md"
+      ],
+      "note": "跨文档对比，两个锚点应分别来自不同文档"
+    },
+    {
+      "id": "X05",
+      "scene": "cross",
+      "type": "boundary",
+      "query": "2026 年公司有没有采购过智能客服系统？",
+      "hit": null,
+      "anchors": "0/0",
+      "anchorRatio": null,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "order-DD-2026-0417.md",
+      "topFiles": [
+        "order-DD-2026-0417.md",
+        "resume-zhang.md",
+        "contract-HT-2026-0088.md"
+      ],
+      "note": "语料无法支撑的宏观问题，期望低分/noise 控制"
+    },
+    {
+      "id": "X06",
+      "scene": "cross",
+      "type": "exact",
+      "query": "POL-RISK-2026 制度是哪天生效的？",
+      "hit": true,
+      "anchors": "1/1",
+      "anchorRatio": 1,
+      "noiseOk": true,
+      "noiseHits": [],
+      "pass": true,
+      "top1Doc": "policy-order-risk.md",
+      "topFiles": [
+        "policy-order-risk.md",
+        "standard-STD-001.md",
+        "contract-HT-2026-0088.md"
+      ],
+      "note": "政策文档元信息"
+    }
+  ]
+}
