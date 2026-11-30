@@ -46,6 +46,7 @@ server/.env.example
 server/test-*.cjs
 server/test-*.mjs
 server/test-*.py
+server/test-*.sh
 server/e2e-*.mjs
 server/e2e-*.cjs
 # 下面三个是早期「只打后端 / 本机 pm2」时代的遗留，容器里用不到：
