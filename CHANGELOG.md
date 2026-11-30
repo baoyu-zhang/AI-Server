@@ -10,6 +10,18 @@
 
 ### 新增
 
+- **开发机 Mac 本机一键安装入口**：新增 `scripts/本机一键安装.command`（演练用，
+  不进客户交付包）。本机无 Docker Desktop 时，双击自动把 docker 指向 Lima VM daemon、
+  重建 socket 软链、用 Lima 的 ssh.config 建 3000 端口转发，再调用包内 install.sh。
+  实测 EXIT=0 全部验收通过，本机可直接访问/登录系统。
+
+### 修复
+
+- **中文 heredoc 变量跨平台崩溃**：安装报告里 `镜像：$IMAGE（架构`、`HTTP $VERIFY_HTTP，`
+  等写法在 macOS 默认 locale 下把全角标点当变量名字符，`set -u` 下报
+  `unbound variable` 崩在安装完成前；Linux VM 不复现所以前几轮演练漏掉。
+  报告段变量统一改为 `${VAR}`，同类 `$arg（` 一并修复。
+
 - **假内网网关演练工具**：新增 `scripts/fake-internal-gateway.mjs`（仅仓库内，
   不进客户交付包），扮演客户 OpenAI 兼容内网网关，同时支持流式/非流式响应并把
   每次调用的模型名写日志。用于演练 #4「网关接通后的真实 AI 对话」——实测一次对话

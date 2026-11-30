@@ -163,7 +163,7 @@ for arg in "$@"; do
     --force) FORCE=1 ;;
     --non-interactive) NON_INTERACTIVE=1 ;;
     -h|--help) usage; exit 0 ;;
-    *) fail "未知参数：$arg（--help 查看用法）"; exit 1 ;;
+    *) fail "未知参数：${arg}（--help 查看用法）"; exit 1 ;;
   esac
 done
 
@@ -589,29 +589,29 @@ write_report() {
   local scenario
   scenario="$(printf '%s' "$HEALTH_JSON" | tr -d '\n' \
     | sed -n 's/.*"scenario"[[:space:]]*:[[:space:]]*{[[:space:]]*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
-  cat > "$REPORT" <<EOF
+  cat > "${REPORT}" <<EOF
 AI-Server 离线包安装报告
 ========================
 状态：SUCCESS
 时间：$(date '+%Y-%m-%d %H:%M:%S %z')
-包目录：$BUNDLE_DIR
-镜像：$IMAGE（架构 $(docker image inspect "$IMAGE" --format '{{.Architecture}}' 2>/dev/null || echo '?')）
-compose 项目名：$COMPOSE_PROJECT_NAME
+包目录：${BUNDLE_DIR}
+镜像：${IMAGE}（架构 $(docker image inspect "${IMAGE}" --format '{{.Architecture}}' 2>/dev/null || echo '?')）
+compose 项目名：${COMPOSE_PROJECT_NAME}
 
 验收结果
 --------
 [PASS] 包完整性：SHA256SUMS 全部通过（docker-compose.yml 为现场可改端口项，已跳过校验）
-[PASS] 容器状态：$VERIFY_CONTAINER
-[PASS] /api/health：HTTP $VERIFY_HTTP，ok:true ready:true
-[PASS] 前端首页：HTTP $VERIFY_FRONTEND
-[INFO] 检索模式：$VERIFY_RETRIEVAL
-[INFO] 模型接入点：$VERIFY_ENDPOINT
-[INFO] 内网网关探测：$VERIFY_GATEWAY
-[INFO] 生效场景：$scenario
+[PASS] 容器状态：${VERIFY_CONTAINER}
+[PASS] /api/health：HTTP ${VERIFY_HTTP}，ok:true ready:true
+[PASS] 前端首页：HTTP ${VERIFY_FRONTEND}
+[INFO] 检索模式：${VERIFY_RETRIEVAL}
+[INFO] 模型接入点：${VERIFY_ENDPOINT}
+[INFO] 内网网关探测：${VERIFY_GATEWAY}
+[INFO] 生效场景：${scenario}
 
 访问与登录
 ----------
-地址：http://<服务器IP>:$port
+地址：http://<服务器IP>:${port}
 账号：$(env_value ADMIN_USERNAME)
 密码：由安装时生成/指定，仅在终端显示一次；本报告不记录明文密码。
 说明：容器每次启动会把该账号密码重置成 .env 里的 ADMIN_PASSWORD。
@@ -619,7 +619,7 @@ compose 项目名：$COMPOSE_PROJECT_NAME
 
 后续运维命令（在包目录执行）
 ----------------------------
-export COMPOSE_PROJECT_NAME=$COMPOSE_PROJECT_NAME
+export COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME}
 bash install.sh --check                       # 随时复核安装状态
 docker compose -f docker-compose.yml --env-file .env ps
 docker compose -f docker-compose.yml --env-file .env logs --tail=100 app
