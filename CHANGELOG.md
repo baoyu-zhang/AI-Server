@@ -10,6 +10,16 @@
 
 ### 新增
 
+- **上下文裁剪事故修复（MAX_CONTEXT_TOKENS）**：实测复现并修复「模型一本正经否认自己
+  说过的话」——1+1 在会话第 1 轮被裁掉后，模型连续 4 轮坚称「没做过任何计算」，甚至
+  「核对」出 calculator 从没被调用（落库证据显示每轮输入都完整带着 calculator 的 tool
+  消息）。根因链：离线包 `.env.example` 没带 `MAX_CONTEXT_TOKENS` → 客户机回退到代码
+  默认 1000 → 带简历 RAG 的会话输入实测 4159 token 触发裁剪 → 开头的 1+1 交换整段被切。
+  修复三件套：① 代码默认值 1000 → 6000；② 交付模板 `.env.example` 新增
+  `MAX_CONTEXT_TOKENS=8000`（含事故说明注释）；③ 新增 `test-context-trim.cjs` 回归
+  （10 断言：默认值下限、事故形态历史在 6000 下不触发裁剪、calculator 的 tool 结果与
+  assistant 回答必须保留、强制裁剪时 tool 消息不成对不保留、最近一条 user 提问永不丢）。
+  已用真实 AG-UI 链路复验：同批历史回放后模型明确答出「之前的计算结果是 1 + 1 = 2」。
 - **一键安装入口自动识别本机环境**：`一键安装.command` 现在先探测 docker，
   客户机正常就直接装；开发机 Mac 无 Docker Desktop 但跑着 Lima VM 时，自动把 docker
   指向 VM daemon、重建 socket 软链、建 3000 端口转发，再走同一安装流程。
