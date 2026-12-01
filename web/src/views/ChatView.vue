@@ -1508,21 +1508,47 @@ function teardownAgentEvents() {
 async function reconcileToolResultsFromServer(thread: string) {
   // 引擎把最后一个事件同步到 messages 走微任务；稍等一拍再读，避免误判为全部缺失
   await new Promise(resolve => setTimeout(resolve, 60))
+  const current = engineList()
   const missing = new Set<string>()
-  for (const id of collectToolData(engineList()).keys()) {
+  for (const id of collectToolData(current).keys()) {
     if (!toolOutputById.has(id) && !toolErrorById.has(id)) missing.add(id)
   }
-  if (!missing.size) return
+  // 已经完整的不查接口：避免每次挂载都多一次无谓请求
+  const hasEmptyText = current.some(m => m.role === 'assistant' && !textOf(m).trim())
+  if (!missing.size && !hasEmptyText) return
   try {
     const body = await fetchJson<{ messages?: Array<Record<string, any>> }>(
       `/api/threads/${encodeURIComponent(thread)}/messages`
     )
-    for (const item of body?.messages || []) {
+    const snapshot = Array.isArray(body?.messages) ? body.messages : []
+    for (const item of snapshot) {
       if (item?.role === 'tool' && typeof item.toolCallId === 'string' && missing.has(item.toolCallId)) {
         toolOutputById.set(item.toolCallId, String(item.content ?? ''))
         missing.delete(item.toolCallId)
-        if (!missing.size) break
       }
+    }
+    // 长工具结果之后的正文帧也可能没被引擎接住。按消息 id 对齐服务端快照，
+    // 只补空正文，不覆盖已经流式渲染出来的内容，也不动思考/工具块。
+    const patched: EngineMessage[] = current.map(m => ({ ...m, content: [...(m.content || [])] }))
+    const byId = new Map(patched.map(m => [String(m.id), m]))
+    let textChanged = false
+    for (const item of snapshot) {
+      if (item?.role !== 'assistant' || typeof item.id !== 'string') continue
+      const text = String(item.content ?? '')
+      if (!text.trim()) continue
+      const found = byId.get(item.id)
+      if (found && !textOf(found).trim()) {
+        ;(found.content ||= []).push({ type: 'markdown', data: text, status: 'complete' } as EngineContent)
+        textChanged = true
+      } else if (!found) {
+        patched.push(...(aguiToEngineMessages([item]) as EngineMessage[]))
+        byId.set(item.id, patched[patched.length - 1])
+        textChanged = true
+      }
+    }
+    if (textChanged) {
+      ;(chatEngine.value as unknown as { setMessages: (items: unknown[], mode?: string) => void } | undefined)
+        ?.setMessages(patched, 'replace')
     }
   } catch {
     // 补不齐不能影响主流程：最坏退回旧行为，刷新页面仍能从持久化快照恢复
