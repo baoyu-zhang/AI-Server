@@ -1502,6 +1502,33 @@ function teardownAgentEvents() {
   eventsBound = false
 }
 
+// RUN_FINISHED 时兜底：把还没拿到结果的工具按服务端落库快照补齐。
+// 长诊断结果（8 处、1.4KB）曾出现 SSE 已发、后端已落库、前端卡片却一直「执行中」；
+// 不再只依赖流事件合并成功与否，收尾时以 SQLite 里的完整快照为准补一次。
+async function reconcileToolResultsFromServer(thread: string) {
+  // 引擎把最后一个事件同步到 messages 走微任务；稍等一拍再读，避免误判为全部缺失
+  await new Promise(resolve => setTimeout(resolve, 60))
+  const missing = new Set<string>()
+  for (const id of collectToolData(engineList()).keys()) {
+    if (!toolOutputById.has(id) && !toolErrorById.has(id)) missing.add(id)
+  }
+  if (!missing.size) return
+  try {
+    const body = await fetchJson<{ messages?: Array<Record<string, any>> }>(
+      `/api/threads/${encodeURIComponent(thread)}/messages`
+    )
+    for (const item of body?.messages || []) {
+      if (item?.role === 'tool' && typeof item.toolCallId === 'string' && missing.has(item.toolCallId)) {
+        toolOutputById.set(item.toolCallId, String(item.content ?? ''))
+        missing.delete(item.toolCallId)
+        if (!missing.size) break
+      }
+    }
+  } catch {
+    // 补不齐不能影响主流程：最坏退回旧行为，刷新页面仍能从持久化快照恢复
+  }
+}
+
 // 本轮收尾：RUN_FINISHED 里没结果的前端工具在这里本地执行并续跑
 function onRunFinished(outcome?: any, messageId?: string) {
   currentAiId(messageId)
@@ -1520,7 +1547,12 @@ function onRunFinished(outcome?: any, messageId?: string) {
   // 有 START 没 RESULT = 服务端交给浏览器执行的工具
   const pendingIds = [...activeToolIds]
   activeToolIds.clear()
-  if (pendingIds.length) void runFrontendTools(pendingIds)
+  if (pendingIds.length) {
+    void runFrontendTools(pendingIds)
+    return
+  }
+  // 纯服务端工具：以落库快照兜底补齐结果，长结果不再卡在「执行中」
+  void reconcileToolResultsFromServer(threadId.value)
 }
 
 // 在浏览器执行前端工具，把结果写进 sidecar；续跑请求会从 messages 里带上 tool 结果
