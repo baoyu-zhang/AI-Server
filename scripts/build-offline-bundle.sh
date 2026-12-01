@@ -201,6 +201,9 @@ cp "$ROOT/docs/操作手册.md"                "$BUNDLE_DIR/docs/操作手册.md
 cp "$ROOT/docs/离线包演练记录.md"          "$BUNDLE_DIR/docs/离线包演练记录.md"
 cp "$ROOT/docs/开发与打包指南.md"          "$BUNDLE_DIR/docs/开发与打包指南.md"
 cp "$ROOT/docs/legal/"*.md                "$BUNDLE_DIR/docs/legal/"
+# 岗位 JD 样例：客户拿到包就能直接上传试评分，覆盖前端/Node/React/AI 应用四类方向
+mkdir -p "$BUNDLE_DIR/samples"
+cp "$ROOT/server/samples/"*.md             "$BUNDLE_DIR/samples/"
 echo ""
 
 # 一键安装入口放在第 5 步 SHA256SUMS 之前：校验和必须覆盖脚本与双击入口，
@@ -317,6 +320,8 @@ macOS 双击会弹出图形按钮选择框，点选操作即执行；Linux/SSH �
 前置条件：客户机已安装 Docker 且 daemon 正在运行。本包不包含 Docker 安装程序。
 ★ 部署前请先看 docs/操作手册.md 第 0.2 节「客户方需要做什么、准备什么」★
   （CPU 架构告知、Docker、模型网关参数、品牌/合同/业务样张、法务审核）
+samples/ 里有 5 份岗位 JD 样例（前端通用 / 前端 AI 方向 / Node / React / AI 应用），
+  可在页面「上传文档 → JD → 填 jobId」直接上传试评分，换成自己的 JD 即可。
 详细手册见 docs/操作手册.md；开发与打包见 docs/开发与打包指南.md；
 安装结果见安装后生成的 INSTALL-REPORT.txt。
 EOF
