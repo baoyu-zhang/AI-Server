@@ -21,9 +21,33 @@ const crypto = require('node:crypto')
 const net = require('node:net') // BlockList：用标准 CIDR 库判定内网网段，不再手写正则逐段比
 const db = require('./db')
 const { recordAudit } = require('./audit')
+const { bus } = require('./event-bus')
 
 /** 支持的事件类型白名单：注册时就校验，防止拼错事件名后永远收不到通知还不自知 */
 const EVENTS = ['run.finished', 'approval.pending']
+
+// ============================================================================
+// 事件总线订阅：webhook 投递是「领域事件的消费者」，不再是业务代码的直接依赖
+//
+// 之前 routes/agui.js 在 run 结束/审批挂起时直接调 dispatchWebhook，聊天主链路
+// 必须 require 本模块才能发出通知。改成订阅 bus 之后：
+//   - 业务侧只 bus.emit('run.finished', { userId, ... })，不认识 webhook；
+//   - 本模块在加载时挂上订阅，投递逻辑（查订阅者、签名、fire-and-forget）收在这里；
+//   - 再加新的事件出口（审计/运维通知）时，业务代码一行不用动。
+//
+// 监听器自身的兜底：dispatchWebhook 内部已对每次投递 .catch（见 deliver 调用处），
+// 这里再包一层 try/catch，连「参数不对直接抛」这种程序 bug 也隔离在总线里，
+// 绝不回传给 emit 方（对话收尾路径）。event-bus 的 emit 本身也做隔离，双保险。
+// ============================================================================
+for (const event of EVENTS) {
+  bus.on(event, (input = {}) => {
+    try {
+      dispatchWebhook(input.userId, event, input.payload || {})
+    } catch (err) {
+      console.error(`[webhook] 处理「${event}」事件失败：`, err?.message)
+    }
+  })
+}
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS webhooks (

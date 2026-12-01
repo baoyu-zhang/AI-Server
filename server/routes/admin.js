@@ -7,6 +7,8 @@
  * 注意这些路由都在默认租户上下文里操作（tenant-admin-routes.js 的 requireDefaultTenant
  * 另行把关租户管理），底座的 index.js 保留挂载点与中间件顺序不变。
  */
+const { parsePageQuery, pageMeta } = require('../pagination')
+
 function registerAdminRoutes(app, deps) {
   const { requireAuth, requireAdmin, db, setUserQuota, recordAudit } = deps
 
@@ -57,9 +59,20 @@ function registerAdminRoutes(app, deps) {
   // 全局审计：admin 看所有人的记录（对比 /api/audit 只看自己）。
   // 不复用 listAudit：它的 WHERE 是 user_id = ?（传 null 恒假）+ actor 匹配，
   // 语义就是"查某个人"，硬塞 null 会静默返回空列表——宁可这里写一条明确的 SQL。
+  // 分页与 /api/audit 同一套约定：?page= 进分页模式，?limit= 保持旧模式。
+  // 全局审计是全平台共用一张表，增长最快，恰恰是最需要分页而不是 limit 截断的视图。
   app.get('/api/admin/audit', requireAuth, requireAdmin, (req, res) => {
     if (req.user.authType !== 'session') return res.status(403).json({ error: '管理操作请用网页登录后进行' })
     try {
+      if (req.query.page !== undefined) {
+        const { page, pageSize, offset } = parsePageQuery(req.query, { defaultSize: 20, maxSize: 200 })
+        const total = db.prepare('SELECT COUNT(*) AS n FROM audit_log').get().n
+        const data = db.prepare(`
+          SELECT id, user_id AS userId, actor, action, target, detail, ip, created_at AS createdAt
+          FROM audit_log ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
+        `).all(pageSize, offset)
+        return res.json({ ok: true, data, page: pageMeta(total, page, pageSize) })
+      }
       const n = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200)
       const data = db.prepare(`
         SELECT id, user_id AS userId, actor, action, target, detail, ip, created_at AS createdAt

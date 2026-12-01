@@ -12,7 +12,7 @@
     "logs:ls": "bash ../scripts/logs.sh ls",
     "db": "node ../scripts/db.mjs",
     "backup": "node backup.js",
-    "test": "node test-scenario-registry.cjs && node test-contract-review.cjs && node test-order-review.cjs && node test-async-context.cjs && node test-model-provider.cjs && node test-weather.cjs && node test-memory.cjs && node test-vector-index-concurrency.cjs && node test-restore-boundary.cjs && node test-isolation-regression.cjs && node test-module-deps.cjs && node test-p1-fixes.cjs && node test-context-trim.cjs",
+    "test": "node test-scenario-registry.cjs && node test-contract-review.cjs && node test-order-review.cjs && node test-async-context.cjs && node test-model-provider.cjs && node test-weather.cjs && node test-memory.cjs && node test-vector-index-concurrency.cjs && node test-restore-boundary.cjs && node test-isolation-regression.cjs && node test-module-deps.cjs && node test-p1-fixes.cjs && node test-context-trim.cjs && node test-event-bus.cjs && node test-pagination.cjs",
     "test:agui": "node test-agui-protocol.mjs",
     "test:weather": "node test-weather.cjs",
     "test:memory": "node test-memory.cjs",

@@ -72,7 +72,9 @@
 | `audit.js` | 75 | 操作审计（audit_log 表，只追加） |
 | `account-routes.js` | 214 | 账号自助/记忆/会话删除/用户停用/租户内角色管理（`PATCH /api/admin/users/:id/role`，三道防自锁）路由 |
 | `api-keys.js` | 101 | API Key 签发与吊销（外部系统调用用） |
-| `webhook-store.js` | 169 | 事件回推（HMAC-SHA256 签名 + SSRF 防护） |
+| `webhook-store.js` | 196 | 事件回推（HMAC-SHA256 签名 + SSRF 防护）；**订阅 event-bus**：run.finished / approval.pending 的投递方 |
+| `event-bus.js` | 136 | 手写 EventEmitter + 进程内总线（单例 bus）：监听器异常隔离、快照遍历；业务代码发领域事件，通知类订阅方（webhook）挂总线上，主链路不依赖通知模块 |
+| `pagination.js` | 73 | 分页参数夹紧 + 页元信息（纯函数）；page/pageSize 偏移分页的统一口径（/api/audit、/api/admin/audit、/api/candidates） |
 | `candidates-store.js` | — | （见第 3 层） |
 
 ### 第 5 层：运维与交付（不碰业务，出事时兜底）

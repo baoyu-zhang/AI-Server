@@ -27,7 +27,7 @@ const { recordAudit } = require('../audit')
 const { saveRun } = require('../threads-store')
 const { saveUsage } = require('../usage-store')
 const { scheduleAutoExtract } = require('../memory-auto')
-const { dispatchWebhook } = require('../webhook-store')
+const { bus } = require('../event-bus')
 const { isKnownModel, listModels } = require('../models')
 const { getScenario } = require('../scenario-registry')
 const { claimSession } = require('../session-ownership')
@@ -564,8 +564,9 @@ function registerAguiRoutes(app, deps) {
             outcome: { type: 'interrupt', interrupts }
           })
           // Webhook：有人要等审批了——通知外部系统（如推送到群机器人提醒用户去网页确认）。
-          // fire-and-forget 不 await：通知不能拖慢本次响应的收尾
-          dispatchWebhook(userId, 'approval.pending', { threadId, runId, interrupts })
+          // 通过事件总线广播领域事件，投递细节由订阅方（webhook-store）自己处理：
+          // 主链路不 require 任何通知模块，emit 是同步且异常隔离的，不会拖慢响应收尾
+          bus.emit('approval.pending', { userId, payload: { threadId, runId, interrupts } })
         } else {
           // 收尾：模型说完了，但计划里可能还有没轮到的步骤。
           // hasText 决定"纯写作步骤"算不算做完——判据是本轮有没有产出非空正文。
@@ -629,14 +630,18 @@ function registerAguiRoutes(app, deps) {
             usage,
             steps: chatStream.result.steps?.length
           })
-          // Webhook：run 结束（正常/审批挂起/中断都算）——给外部系统对账、记录用
-          dispatchWebhook(userId, 'run.finished', {
-            threadId,
-            runId,
-            phase: finalState?.phase || 'done',   // done / interrupted：接收方可据此区分要不要提醒审批
-            model: chatStream.meta.modelId,
-            inputTokens: usage?.inputTokens || 0, // 真实 token，口径与 /api/usage 一致
-            outputTokens: usage?.outputTokens || 0
+          // Webhook：run 结束（正常/审批挂起/中断都算）——给外部系统对账、记录用。
+          // 走事件总线广播（见 approval.pending 处的说明），payload 字段与投递方约定不变
+          bus.emit('run.finished', {
+            userId,
+            payload: {
+              threadId,
+              runId,
+              phase: finalState?.phase || 'done',   // done / interrupted：接收方可据此区分要不要提醒审批
+              model: chatStream.meta.modelId,
+              inputTokens: usage?.inputTokens || 0, // 真实 token，口径与 /api/usage 一致
+              outputTokens: usage?.outputTokens || 0
+            }
           })
         } catch (err) {
           log.error('[usage] 用量记录失败', { threadId, runId, err: err?.message })

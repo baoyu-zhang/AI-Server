@@ -6,23 +6,24 @@
         <UserIcon class="cand-panel__title-icon" />
         <!-- 第二阶段：标题走术语字典，换行业时这里自动跟着变 -->
         <span>{{ term('candidate') }}</span>
-        <span class="cand-panel__count">{{ candidates.length }}</span>
+        <span class="cand-panel__count">{{ total }}</span>
       </div>
       <t-button variant="text" shape="square" size="small" :loading="loading" title="刷新列表" @click="load">
         <RefreshIcon />
       </t-button>
     </div>
 
-    <!-- 按状态筛选：状态是这张表唯一值得天天用的筛选维度 -->
+    <!-- 按状态筛选：状态是这张表唯一值得天天用的筛选维度。筛选条件直接下推到服务端，
+         客户端只渲染当页——前端先拉全量再 filter 的写法会让分页失去意义 -->
     <div class="cand-filter">
-      <t-select v-model="statusFilter" :options="statusFilterOptions" size="small" :popup-props="{ attach: 'body' }" />
+      <t-select v-model="statusFilter" :options="statusFilterOptions" size="small" :popup-props="{ attach: 'body' }" @change="onFilterChange" />
     </div>
 
     <div class="cand-list">
       <div v-if="loading" class="cand-empty"><t-loading size="small" /></div>
       <template v-else>
         <div v-if="!visibleCandidates.length" class="cand-empty">
-          {{ candidates.length ? '该状态下没有候选人' : '还没有候选人，先在「文档」页上传简历并填写候选人标识' }}
+          {{ total ? '该状态下没有候选人' : '还没有候选人，先在「文档」页上传简历并填写候选人标识' }}
         </div>
         <div v-for="item in visibleCandidates" :key="item.candidateId" class="cand-card">
           <!-- 第一行：姓名 + 状态。状态用颜色区分，扫一眼就知道谁卡在哪一步 -->
@@ -70,7 +71,14 @@
       </template>
     </div>
 
-    <div class="cand-panel__foot">共 {{ candidates.length }} 人 · 评分与状态由对话中的工具写入</div>
+    <!-- 分页条：total > 一页时才出现。页码与「下一页」由服务端的 page 元信息驱动 -->
+    <div v-if="totalPages > 1" class="cand-pager">
+      <t-button variant="text" size="small" :disabled="page <= 1 || loading" @click="goPage(page - 1)">上一页</t-button>
+      <span class="cand-pager__info">第 {{ page }} / {{ totalPages }} 页</span>
+      <t-button variant="text" size="small" :disabled="!hasMore || loading" @click="goPage(page + 1)">下一页</t-button>
+    </div>
+
+    <div class="cand-panel__foot">共 {{ total }} 人 · 评分与状态由对话中的工具写入</div>
 
     <!--
       候选人没关联岗位时，让用户当场选一个再评估。
@@ -141,6 +149,13 @@ const expandedId = ref('')
 const statusFilter = ref('')
 const statusFilterOptions = ref<{ label: string; value: string }[]>([{ label: '全部状态', value: '' }])
 
+// ===== 分页状态（服务端分页：翻页和筛选都下推到 /api/candidates） =====
+const PAGE_SIZE = 10
+const page = ref(1)
+const total = ref(0)
+const totalPages = ref(0)
+const hasMore = ref(false)
+
 // 岗位选择弹窗：只在"候选人没有关联岗位"时出现
 const jobPickerVisible = ref(false)
 const jobOptions = ref<JobItem[]>([])
@@ -165,9 +180,20 @@ const statusTheme = (status: string) => STATUS_THEME[status] || 'default'
 // 分数颜色沿用项目里的中式习惯：高分"好看"用品牌绿，低分用红
 const scoreClass = (score: number) => (score >= 75 ? 'is-good' : score >= 60 ? 'is-mid' : 'is-bad')
 
-const visibleCandidates = computed(() =>
-  statusFilter.value ? candidates.value.filter(item => item.status === statusFilter.value) : candidates.value
-)
+// 列表即当页数据：筛选已在服务端做，前端不再 filter（visibleCandidates 仅是别名，保留插槽语义）
+const visibleCandidates = computed(() => candidates.value)
+
+// 翻页 / 切筛选的统一入口。换筛选条件必须回到第 1 页：
+// 否则可能出现「第 3 页 × 新筛选条件」这种越界请求，服务端返回空页，用户以为没数据
+function goPage(target: number) {
+  page.value = Math.max(1, target)
+  void load()
+}
+
+function onFilterChange() {
+  page.value = 1
+  void load()
+}
 
 function toggle(candidateId: string) {
   expandedId.value = expandedId.value === candidateId ? '' : candidateId
@@ -181,10 +207,24 @@ function formatTime(timestamp?: number) {
 async function load() {
   loading.value = true
   try {
-    const res = await fetch('/api/candidates', { headers: authHeaders() })
+    // 服务端筛选 + 分页：status 下推（接口本来就支持 jobId/status 查询参数），
+    // page/pageSize 让后端只回当页 + 页元信息。URLSearchParams 自动做查询串转义
+    const params = new URLSearchParams({ page: String(page.value), pageSize: String(PAGE_SIZE) })
+    if (statusFilter.value) params.set('status', statusFilter.value)
+    const res = await fetch(`/api/candidates?${params}`, { headers: authHeaders() })
     const data = await res.json().catch(() => ({}))
     if (!res.ok) throw new Error(data.error || `请求失败（${res.status}）`)
     candidates.value = data.data || []
+    // 页元信息来自服务端 COUNT：total/totalPages/hasMore 都以后端为准，前端不自算
+    total.value = data.page?.total ?? candidates.value.length
+    totalPages.value = data.page?.totalPages ?? 1
+    hasMore.value = Boolean(data.page?.hasMore)
+    // 请求越界（比如删数据后页码超了）自动回退到最后一页，避免卡死在空页
+    if (page.value > 1 && !candidates.value.length && total.value > 0) {
+      page.value = totalPages.value
+      void load()
+      return
+    }
     // 状态下拉的服务端权威列表也一并带回来了，前端不再写死一份
     if (Array.isArray(data.statuses) && data.statuses.length) {
       statusFilterOptions.value = [{ label: '全部状态', value: '' }, ...data.statuses.map((item: string) => ({ label: item, value: item }))]
@@ -414,6 +454,20 @@ defineExpose({ load })
   display: flex;
   gap: var(--td-comp-margin-xs);
   margin-top: var(--td-comp-margin-s);
+}
+
+.cand-pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--td-comp-margin-s);
+  padding-top: var(--td-comp-paddingTB-s);
+}
+
+.cand-pager__info {
+  font-size: var(--td-font-size-body-small);
+  color: var(--td-text-color-secondary);
+  white-space: nowrap;
 }
 
 .cand-panel__foot {

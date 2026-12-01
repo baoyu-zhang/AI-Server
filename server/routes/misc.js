@@ -7,7 +7,8 @@
  * 依赖显式注入：requireAuth / requireAdmin / db / setUserQuota / recordAudit /
  * tenantAllowedModels 都是入口装配出来的句柄，反向 require 入口会成环。
  */
-const { listAudit } = require('../audit')
+const { listAudit, listAuditPage } = require('../audit')
+const { parsePageQuery, pageMeta } = require('../pagination')
 const { listModels, DEFAULT_MODEL } = require('../models')
 const { initMcp, listMcpServers } = require('../mcp-client')
 const { listUsage, sumUsage } = require('../usage-store')
@@ -18,9 +19,17 @@ const { registerAdminRoutes } = require('./admin')
 function registerMiscRoutes(app, deps) {
   const { requireAuth, requireAdmin, db, setUserQuota, recordAudit, tenantAllowedModels } = deps
 
-  // 审计查询：只返回自己的记录（管理员全局视图在管理员接口里）
+  // 审计查询：只返回自己的记录（管理员全局视图在管理员接口里）。
+  // 两种模式：
+  //   ?page=1&pageSize=20  → 分页模式：{ data, page:{total,totalPages,hasMore,...} }，前端翻页用；
+  //   ?limit=30（或不传）  → 旧模式：只取最近 N 条，老调用方（eval 脚本）零改动。
   app.get('/api/audit', (req, res) => {
     try {
+      if (req.query.page !== undefined) {
+        const { page, pageSize, offset } = parsePageQuery(req.query, { defaultSize: 20, maxSize: 200 })
+        const { rows, total } = listAuditPage(req.user.userId, req.user.username, offset, pageSize)
+        return res.json({ ok: true, data: rows, page: pageMeta(total, page, pageSize) })
+      }
       const data = listAudit(req.user.userId, req.user.username, req.query.limit)
       res.json({ ok: true, data })
     } catch (err) {

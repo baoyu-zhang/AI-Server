@@ -27,6 +27,7 @@ const { tool } = require('ai')
 const { z } = require('zod')
 const { getCandidates, getJobs } = require('../rag-vector')
 const { scoreResumeAgainstJD } = require('../score-resume')
+const { parsePageQuery, pageMeta } = require('../pagination')
 const {
   CANDIDATE_STATUS,
   listCandidates: listCandidateRecords,
@@ -242,10 +243,28 @@ function routes(ctx) {
               updatedAt: record?.updatedAt || resume.createdAt
             }
           })
-          // 筛选放服务端：前端拿到全量再 filter 也能做，但将来接分页时接口形状就得改
+          // 筛选放服务端：前端拿到全量再 filter 也能做，但分页必须在服务端做——
+          // 客户端先全量再切片等于分页白做，带宽和内存一点没省。
+          // 筛选（jobId/status）与分页（page/pageSize）共用这一处。
           const { jobId, status } = req.query
           if (jobId) data = data.filter(item => item.jobId === jobId)
           if (status) data = data.filter(item => item.status === status)
+
+          // 分页是可选能力：带 ?page= 才分页（{ data, page } 多一层页元信息），
+          // 不带 page 时保持旧形状（全量 data），老调用方（eval 脚本 / e2e）零改动。
+          // 前端候选人面板从上线第一天就按「服务端筛选 + 服务端分页」接入。
+          if (req.query.page !== undefined) {
+            const { page, pageSize, offset } = parsePageQuery(req.query, { defaultSize: 10, maxSize: 50 })
+            const total = data.length
+            // 按 updatedAt 倒序在此前的 sort 已完成；列表是内存数组，切片即 OFFSET 语义。
+            // 候选人列表的稳定性天然成立：数组在单进程内存里，两次请求之间若没有写操作顺序必一致。
+            return res.json({
+              ok: true,
+              data: data.slice(offset, offset + pageSize),
+              page: pageMeta(total, page, pageSize),
+              statuses: CANDIDATE_STATUS
+            })
+          }
           res.json({ ok: true, data, statuses: CANDIDATE_STATUS })
         } catch (err) {
           console.error('获取候选人列表失败', err)

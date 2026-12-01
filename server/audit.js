@@ -74,4 +74,35 @@ function listAudit(userId, username, limit = 50) {
   ).all(userId, username || null, username || null, n)
 }
 
-module.exports = { recordAudit, listAudit }
+/**
+ * 分页版审计查询：COUNT 全量 + LIMIT/OFFSET 取当页。
+ *
+ * 与 listAudit 的关系：limit 版兼容旧调用方（eval 脚本的 ?limit=30）不删；
+ * 前端列表翻页走这个版本——前端要知道 total 才能渲染页码与「下一页」。
+ *
+ * 两个 SQL 正确性细节：
+ * ① WHERE 与 ORDER BY 和 listAudit 完全一致（同一套可见性口径、同一套排序），
+ *    否则两种模式返回的数据顺序不一样，翻页会丢/重；
+ * ② ORDER BY 带 id DESC tiebreaker：同毫秒多条记录在两次查询间顺序可能不同
+ *    （SQLite 不保证排序稳定性），没有主键兜底，翻页时会出现「丢一条、重一条」。
+ *
+ * @param {string} userId
+ * @param {string|null} username
+ * @param {number} offset 已夹紧的偏移（pagination.js 负责，这里不重复校验）
+ * @param {number} pageSize 1~200
+ * @returns {{rows: Array, total: number}}
+ */
+function listAuditPage(userId, username, offset, pageSize) {
+  const where = 'WHERE user_id = ? OR (? IS NOT NULL AND actor = ?)'
+  const params = [userId, username || null, username || null]
+  const total = db.prepare(`SELECT COUNT(*) AS n FROM audit_log ${where}`).get(...params).n
+  const rows = db.prepare(
+    `SELECT id, action, target, detail, ip, created_at
+       FROM audit_log
+       ${where}
+      ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+  ).all(...params, pageSize, offset)
+  return { rows, total }
+}
+
+module.exports = { recordAudit, listAudit, listAuditPage }
