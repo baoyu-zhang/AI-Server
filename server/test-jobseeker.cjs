@@ -62,6 +62,25 @@ async function main() {
   const saved = JSON.parse(fs.readFileSync(store.STORE_FILE, 'utf8'))
   check('落盘文件是可解析 JSON 且含两张草稿', Array.isArray(saved.drafts) && saved.drafts.length === 2)
 
+  console.log('\n【3b】删除与一键清空：只动当前用户可见的记录')
+  const extraA = await store.addDraft({ candidateId: 'tmp-a', jobId: 'fe', items: [], needsConfirm: [] }, 'user-A')
+  const extraB = await store.addDraft({ candidateId: 'tmp-b', jobId: 'fe', items: [], needsConfirm: [] }, 'user-B')
+  check('越权单条删除返回 false', (await store.remove('drafts', extraB.id, 'user-A')) === false)
+  check('本人单条删除成功', (await store.remove('drafts', extraA.id, 'user-A')) === true)
+  check('单条删除后本人只剩原草稿', (await store.listDrafts('user-A')).length === 1)
+  check('越权删除没动对方数据', (await store.listDrafts('user-B')).length === 2)
+  check('按类型清空只删本人（1 条）', (await store.clear('drafts', 'user-A')) === 1)
+  check('按类型清空后本人已空', (await store.listDrafts('user-A')).length === 0)
+  check('按类型清空不碰对方', (await store.listDrafts('user-B')).length === 2)
+  const diagA = await store.addDiagnosis({ candidateId: 'tmp-a', items: [] }, 'user-A')
+  const diagB = await store.addDiagnosis({ candidateId: 'tmp-b', items: [] }, 'user-B')
+  check('一键清空只删本人（1 条）', (await store.clearAll('user-A')) === 1)
+  check('一键清空不碰对方诊断', (await store.getDiagnosis(diagB.id, 'user-B')) !== null)
+  check('自己的诊断确实已删', (await store.getDiagnosis(diagA.id, 'user-A')) === null)
+  let invalidKindRejected = false
+  try { await store.clear('not-a-kind', 'user-A') } catch { invalidKindRejected = true }
+  check('未知记录类型不 silently 清空', invalidKindRejected)
+
   console.log('\n【4】场景注册与插件契约')
   const s = registry.SCENARIOS.jobseeker
   check('场景已注册', Boolean(s) && s.id === 'jobseeker')
@@ -78,7 +97,20 @@ async function main() {
   const names = Object.keys(tools)
   check('六个业务工具齐全', ['listMyResumes', 'listTargetJobs', 'diagnoseResume', 'rewriteResumeForJD', 'generateInterviewQuestions', 'evaluateAnswer'].every(n => names.includes(n)), names.join(','))
   check('无审批工具（写操作不覆盖原简历）', Object.keys(plugin.approvalTools()).length === 0)
-  check('路由三条且路径正确', JSON.stringify(plugin.routes({}).map(r => r.path)) === JSON.stringify(['/api/resumes', '/api/jobs', '/api/jobseeker/overview']))
+  const routes = plugin.routes({})
+  check('六条路由且路径正确', JSON.stringify(routes.map(r => r.path)) === JSON.stringify([
+    '/api/resumes', '/api/jobs', '/api/jobseeker/overview',
+    '/api/jobseeker/records/:kind/:id', '/api/jobseeker/records/:kind', '/api/jobseeker/records'
+  ]))
+  check('三条删除路由声明 DELETE', routes.filter(r => r.method === 'delete').length === 3)
+  const { registerScenarioRoutes } = require('./agui-tools')
+  const registered = []
+  registerScenarioRoutes({
+    get: (p) => registered.push(['GET', p]),
+    delete: (p) => registered.push(['DELETE', p])
+  })
+  check('底座按声明注册 DELETE 路由', registered.some(([m, p]) => m === 'DELETE' && p === '/api/jobseeker/records'))
+  check('旧路由仍按 GET 注册', registered.filter(([m]) => m === 'GET').length === 3)
   delete process.env.SCENARIO
 
   console.log(`\n结果：${passed} 通过 / ${failed} 失败`)

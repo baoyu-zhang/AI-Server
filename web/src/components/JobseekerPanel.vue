@@ -7,9 +7,14 @@
   <div class="js-panel">
     <div class="js-panel__head">
       <div class="js-panel__title">求职助手</div>
-      <t-button variant="text" shape="square" size="small" :loading="loading" title="刷新记录" @click="load">
-        <RefreshIcon />
-      </t-button>
+      <div class="js-panel__tools">
+        <t-popconfirm theme="danger" content="清空全部诊断、草稿、题目和答题记录？删除后不可恢复。" @confirm="clearAll">
+          <t-button variant="text" size="small" theme="danger" title="清空全部记录">清空全部</t-button>
+        </t-popconfirm>
+        <t-button variant="text" shape="square" size="small" :loading="loading" title="刷新记录" @click="load">
+          <RefreshIcon />
+        </t-button>
+      </div>
     </div>
 
     <div class="js-panel__notice">改写只给建议，不会覆盖原简历。采用前请本人核对事实。</div>
@@ -35,12 +40,22 @@
 
       <!-- 一、诊断 -->
       <template v-if="overview.diagnoses.length">
-        <h4 class="js-section">简历诊断（{{ overview.diagnoses.length }}）</h4>
+        <div class="js-section__row">
+          <h4 class="js-section">简历诊断（{{ overview.diagnoses.length }}）</h4>
+          <t-popconfirm theme="danger" content="清空全部诊断结果？删除后不可恢复。" @confirm="clearKind('diagnoses')">
+            <t-button variant="text" size="small" theme="danger">清空</t-button>
+          </t-popconfirm>
+        </div>
         <div v-for="d in overview.diagnoses.slice(0, 10)" :key="d.id" class="js-card">
-          <button type="button" class="js-card__top" @click="toggle(d.id)">
-            <span class="js-card__name">{{ d.candidateId }}<span v-if="d.jobId" class="js-card__job"> @{{ d.jobId }}</span></span>
-            <span class="js-card__count">{{ d.items.length }} 处</span>
-          </button>
+          <div class="js-card__top">
+            <button type="button" class="js-card__toggle" @click="toggle(d.id)">
+              <span class="js-card__name">{{ d.candidateId }}<span v-if="d.jobId" class="js-card__job"> @{{ d.jobId }}</span></span>
+              <span class="js-card__count">{{ d.items.length }} 处</span>
+            </button>
+            <t-popconfirm theme="danger" content="删除这条诊断？" @confirm="removeRecord('diagnoses', d.id)">
+              <t-button variant="text" size="small" theme="danger" title="删除这条诊断">删除</t-button>
+            </t-popconfirm>
+          </div>
           <div v-if="expanded[d.id]" class="js-card__body">
             <div v-for="issue in d.items" :key="issue.original" class="js-item">
               <t-tag size="small" variant="light">{{ issue.problem }}</t-tag>
@@ -54,12 +69,22 @@
 
       <!-- 二、改写草稿 -->
       <template v-if="overview.drafts.length">
-        <h4 class="js-section">改写草稿（{{ overview.drafts.length }}）</h4>
+        <div class="js-section__row">
+          <h4 class="js-section">改写草稿（{{ overview.drafts.length }}）</h4>
+          <t-popconfirm theme="danger" content="清空全部改写草稿？删除后不可恢复。" @confirm="clearKind('drafts')">
+            <t-button variant="text" size="small" theme="danger">清空</t-button>
+          </t-popconfirm>
+        </div>
         <div v-for="d in overview.drafts.slice(0, 10)" :key="d.id" class="js-card">
-          <button type="button" class="js-card__top" @click="toggle(d.id)">
-            <span class="js-card__name">{{ d.candidateId }}<span v-if="d.jobId" class="js-card__job"> @{{ d.jobId }}</span></span>
-            <span class="js-card__count">{{ d.items.length }} 条</span>
-          </button>
+          <div class="js-card__top">
+            <button type="button" class="js-card__toggle" @click="toggle(d.id)">
+              <span class="js-card__name">{{ d.candidateId }}<span v-if="d.jobId" class="js-card__job"> @{{ d.jobId }}</span></span>
+              <span class="js-card__count">{{ d.items.length }} 条</span>
+            </button>
+            <t-popconfirm theme="danger" content="删除这条改写草稿？" @confirm="removeRecord('drafts', d.id)">
+              <t-button variant="text" size="small" theme="danger" title="删除这条草稿">删除</t-button>
+            </t-popconfirm>
+          </div>
           <div v-if="expanded[d.id]" class="js-card__body">
             <div v-for="item in d.items" :key="item.original" class="js-item">
               <div class="js-item__label">原</div>
@@ -80,12 +105,22 @@
 
       <!-- 三、题目集 -->
       <template v-if="overview.questionSets.length">
-        <h4 class="js-section">面试题库（{{ overview.questionSets.length }}）</h4>
+        <div class="js-section__row">
+          <h4 class="js-section">面试题库（{{ overview.questionSets.length }}）</h4>
+          <t-popconfirm theme="danger" content="清空全部题目集？删除后不可恢复。" @confirm="clearKind('questionSets')">
+            <t-button variant="text" size="small" theme="danger">清空</t-button>
+          </t-popconfirm>
+        </div>
         <div v-for="set in overview.questionSets.slice(0, 10)" :key="set.id" class="js-card">
-          <button type="button" class="js-card__top" @click="toggle(set.id)">
-            <span class="js-card__name">{{ set.jobId }}<span class="js-card__job"> · {{ set.candidateId }}</span></span>
-            <span class="js-card__count">{{ set.items.length }} 题</span>
-          </button>
+          <div class="js-card__top">
+            <button type="button" class="js-card__toggle" @click="toggle(set.id)">
+              <span class="js-card__name">{{ set.jobId }}<span class="js-card__job"> · {{ set.candidateId }}</span></span>
+              <span class="js-card__count">{{ set.items.length }} 题</span>
+            </button>
+            <t-popconfirm theme="danger" content="删除这套面试题？" @confirm="removeRecord('questionSets', set.id)">
+              <t-button variant="text" size="small" theme="danger" title="删除这套面试题">删除</t-button>
+            </t-popconfirm>
+          </div>
           <div v-if="expanded[set.id]" class="js-card__body">
             <div v-for="q in set.items" :key="q.id" class="js-item">
               <div class="js-item__label">{{ q.id }} · {{ q.category }}</div>
@@ -99,12 +134,22 @@
 
       <!-- 四、练习记录 -->
       <template v-if="overview.practices.length">
-        <h4 class="js-section">答题记录（{{ overview.practices.length }}）</h4>
+        <div class="js-section__row">
+          <h4 class="js-section">答题记录（{{ overview.practices.length }}）</h4>
+          <t-popconfirm theme="danger" content="清空全部答题记录？删除后不可恢复。" @confirm="clearKind('practices')">
+            <t-button variant="text" size="small" theme="danger">清空</t-button>
+          </t-popconfirm>
+        </div>
         <div v-for="p in overview.practices.slice(0, 10)" :key="p.id" class="js-card">
-          <button type="button" class="js-card__top" @click="toggle(p.id)">
-            <span class="js-card__name">{{ p.question }}</span>
-            <t-tag size="small" variant="light" :theme="scoreTheme(p.score)">{{ p.score }} 分</t-tag>
-          </button>
+          <div class="js-card__top">
+            <button type="button" class="js-card__toggle" @click="toggle(p.id)">
+              <span class="js-card__name">{{ p.question }}</span>
+              <t-tag size="small" variant="light" :theme="scoreTheme(p.score)">{{ p.score }} 分</t-tag>
+            </button>
+            <t-popconfirm theme="danger" content="删除这条答题记录？" @confirm="removeRecord('practices', p.id)">
+              <t-button variant="text" size="small" theme="danger" title="删除这条记录">删除</t-button>
+            </t-popconfirm>
+          </div>
           <div v-if="expanded[p.id]" class="js-card__body">
             <div class="js-item__tip">答到：{{ (p.covered || []).join('、') || '无' }}</div>
             <div class="js-item__tip">漏掉：{{ (p.missing || []).join('、') || '无' }}</div>
@@ -147,8 +192,11 @@ const jobOptions = ref<{ label: string; value: string }[]>([])
 
 const hasAny = computed(() => Object.values(overview.value).some(list => list.length > 0))
 
-async function request<T>(url: string): Promise<T> {
-  const res = await fetch(url, { headers: authHeaders() })
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: { ...authHeaders(), ...(init?.headers || {}) }
+  })
   const data = await res.json().catch(() => ({}))
   if (!res.ok) throw new Error((data as { error?: string }).error || `请求失败（${res.status}）`)
   return data as T
@@ -180,6 +228,42 @@ async function load() {
 
 function toggle(id: string) {
   expanded.value = { ...expanded.value, [id]: !expanded.value[id] }
+}
+
+/** 删除动作都只删求职业务记录，不动简历原件、JD、向量库或聊天会话。 */
+async function removeRecord(kind: string, id: string) {
+  try {
+    await request(`/api/jobseeker/records/${kind}/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    const next = { ...expanded.value }
+    delete next[id]
+    expanded.value = next
+    await load()
+    MessagePlugin.success('已删除')
+  } catch (err) {
+    MessagePlugin.error((err as Error).message)
+  }
+}
+
+async function clearKind(kind: string) {
+  try {
+    const data = await request<{ deleted?: number }>(`/api/jobseeker/records/${kind}`, { method: 'DELETE' })
+    expanded.value = {}
+    await load()
+    MessagePlugin.success(`已清空 ${data.deleted ?? 0} 条`)
+  } catch (err) {
+    MessagePlugin.error((err as Error).message)
+  }
+}
+
+async function clearAll() {
+  try {
+    const data = await request<{ deleted?: number }>('/api/jobseeker/records', { method: 'DELETE' })
+    expanded.value = {}
+    await load()
+    MessagePlugin.success(`已清空 ${data.deleted ?? 0} 条记录`)
+  } catch (err) {
+    MessagePlugin.error((err as Error).message)
+  }
 }
 
 function scoreTheme(score: number): 'success' | 'warning' | 'danger' {
@@ -225,8 +309,9 @@ defineExpose({ load })
   overflow-y: auto;
   overscroll-behavior: contain;
 }
-.js-panel__head { display: flex; align-items: center; justify-content: space-between; }
+.js-panel__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .js-panel__title { font-size: var(--td-font-size-title-small); font-weight: 500; color: var(--color-text-primary); }
+.js-panel__tools { display: flex; align-items: center; gap: 2px; }
 .js-panel__notice {
   margin: 8px 0;
   padding: 6px 8px;
@@ -238,8 +323,9 @@ defineExpose({ load })
 }
 .js-actions { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
 .js-actions__row { display: flex; gap: 6px; flex-wrap: wrap; }
+.js-section__row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 16px 0 6px; }
 .js-section {
-  margin: 16px 0 6px;
+  margin: 0;
   font-size: 13px;
   font-weight: 500;
   color: var(--color-text-primary);
@@ -254,9 +340,16 @@ defineExpose({ load })
 .js-card__top {
   display: flex;
   align-items: center;
+  gap: 4px;
+  padding-right: 6px;
+}
+.js-card__toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
-  width: 100%;
   padding: 8px;
   border: 0;
   background: transparent;

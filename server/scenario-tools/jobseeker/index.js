@@ -130,6 +130,34 @@ async function onDocumentIngested() {
 }
 
 /**
+ * 删除求职记录。三类端点：单条 / 某一类全部 / 四类全部。
+ * ★ 只删 jobseeker.json 里的业务记录，不碰上传的简历 JD、向量库、聊天会话。
+ * ★ userId 每个请求从 req.user 取：路由注册时没有登录用户，捕获 ctx 会越权。
+ */
+async function handleDeleteRecords(req, res, ctx) {
+  const kind = req.params?.kind
+  const id = req.params?.id
+  if (kind !== undefined && !store.KINDS.has(kind)) {
+    return res.status(400).json({ error: `未知的记录类型：${kind}` })
+  }
+  try {
+    const userId = req.user?.userId || ctx.userId || ''
+    let deleted
+    if (id !== undefined) {
+      deleted = (await store.remove(kind, id, userId)) ? 1 : 0
+    } else if (kind !== undefined) {
+      deleted = await store.clear(kind, userId)
+    } else {
+      deleted = await store.clearAll(userId)
+    }
+    return res.json({ ok: true, deleted })
+  } catch (err) {
+    console.error('删除求职助手记录失败', err)
+    return res.status(500).json({ error: err.message })
+  }
+}
+
+/**
  * 结构化数据接口：求职助手面板一次拉全部业务记录（自己用的规模，量很小）。
  * ★ userId 必须每个请求从 req.user 取，不能在注册时从 ctx 捕获——
  *   路由只在进程启动时注册一次，那时没有登录用户。
@@ -189,6 +217,21 @@ function routes(ctx) {
           res.status(500).json({ error: err.message })
         }
       }
+    },
+    {
+      method: 'delete',
+      path: '/api/jobseeker/records/:kind/:id',
+      handler: (req, res) => handleDeleteRecords(req, res, ctx)
+    },
+    {
+      method: 'delete',
+      path: '/api/jobseeker/records/:kind',
+      handler: (req, res) => handleDeleteRecords(req, res, ctx)
+    },
+    {
+      method: 'delete',
+      path: '/api/jobseeker/records',
+      handler: (req, res) => handleDeleteRecords(req, res, ctx)
     }
   ]
 }

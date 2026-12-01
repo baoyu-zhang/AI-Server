@@ -26,6 +26,7 @@ const DATA_DIR = require('../../paths').PATHS.DATA_DIR
 const STORE_FILE = process.env.JOBSEEKER_STORE_FILE || path.join(DATA_DIR, 'jobseeker.json')
 
 const EMPTY = () => ({ diagnoses: [], drafts: [], questionSets: [], practices: [] })
+const KINDS = new Set(Object.keys(EMPTY()))
 
 let cache = null
 let writeChain = Promise.resolve()
@@ -33,6 +34,10 @@ let writeChain = Promise.resolve()
 function visible(record, userId) {
   if (!userId) return true
   return !record.userId || record.userId === userId
+}
+
+function assertKind(kind) {
+  if (!KINDS.has(kind)) throw new Error(`未知的记录类型：${kind}`)
 }
 
 function shortId() {
@@ -100,6 +105,46 @@ function get(kind, id, userId) {
   })
 }
 
+/**
+ * 删除一条记录。userId 非空时只能删自己的，无主旧数据沿用"可见即可删"口径。
+ * 找不到或越权返回 false，不抛错——前端按"已删除（0 条）"处理即可，
+ * 不把"本来就没了"和"删不动"混成 500。
+ */
+async function remove(kind, id, userId) {
+  assertKind(kind)
+  const all = await loadAll()
+  const index = all[kind].findIndex(row => row.id === id && visible(row, userId))
+  if (index < 0) return false
+  all[kind].splice(index, 1)
+  await persist()
+  return true
+}
+
+/** 清空某一类记录，返回实际删除条数。 */
+async function clear(kind, userId) {
+  assertKind(kind)
+  const all = await loadAll()
+  const kept = all[kind].filter(row => !visible(row, userId))
+  const deleted = all[kind].length - kept.length
+  if (!deleted) return 0
+  all[kind] = kept
+  await persist()
+  return deleted
+}
+
+/** 一键清空四类业务记录；上传的简历/JD 和聊天会话不在这里，绝不顺手删。 */
+async function clearAll(userId) {
+  const all = await loadAll()
+  let deleted = 0
+  for (const kind of KINDS) {
+    const kept = all[kind].filter(row => !visible(row, userId))
+    deleted += all[kind].length - kept.length
+    all[kind] = kept
+  }
+  if (deleted) await persist()
+  return deleted
+}
+
 // ---- 诊断 ----
 const addDiagnosis = (data, userId) => insert('diagnoses', data, userId)
 const listDiagnoses = (userId, filter) => list('diagnoses', userId, filter)
@@ -127,9 +172,11 @@ function resetCacheForTest() {
 
 module.exports = {
   STORE_FILE,
+  KINDS,
   addDiagnosis, listDiagnoses, getDiagnosis,
   addDraft, listDrafts, getDraft,
   addQuestionSet, listQuestionSets, getQuestionSet,
   addPractice, listPractices,
+  remove, clear, clearAll,
   resetCacheForTest
 }

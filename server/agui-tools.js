@@ -531,10 +531,17 @@ function registerScenarioRoutes(app, ctx = {}) {
     console.error(`[scenario] 插件 ${plugin.id} 路由注册失败：`, err.message)
     return
   }
+  // 不写 method 的旧插件仍是 GET，保持契约兼容；新插件可显式声明 DELETE。
+  const ALLOWED_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete'])
   for (const route of routeList) {
     if (!route?.path || typeof route.handler !== 'function') continue
-    app.get(route.path, route.handler)
-    console.log(`[scenario] 已挂载场景路由 ${route.path}`)
+    const method = String(route.method || 'get').toLowerCase()
+    if (!ALLOWED_METHODS.has(method) || typeof app[method] !== 'function') {
+      console.warn(`[scenario] 跳过不支持的场景路由 ${method.toUpperCase()} ${route.path}`)
+      continue
+    }
+    app[method](route.path, route.handler)
+    console.log(`[scenario] 已挂载场景路由 ${method.toUpperCase()} ${route.path}`)
   }
 }
 
