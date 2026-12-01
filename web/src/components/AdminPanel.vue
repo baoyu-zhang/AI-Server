@@ -54,6 +54,19 @@ const usageByModel = ref<{ model: string; runs: number; inputTokens: number; out
 const audits = ref<AdminAuditRow[]>([])
 const loading = ref(false)
 
+/*
+ * 全局审计分页：走服务端 ?page= 模式（COUNT + LIMIT/OFFSET），前端不自算 total。
+ * 每页 10 条——这张表 max-height 260px，10 行刚好看满不出现内部滚动条。
+ * 为什么不再拉「最近 30 条」：条数一多就没法往前翻，管理员要查上周的登录失败
+ * 只能去命令行敲 sqlite，等于审计只有 30 条的视野。
+ */
+const AUDIT_PAGE_SIZE = 10
+const auditPage = ref(1)
+const auditTotal = ref(0)
+const auditTotalPages = ref(0)
+const auditHasMore = ref(false)
+const auditLoading = ref(false)
+
 /** 当前页只管当前租户的 users 表（分库方案），把范围明写出来，免得管理员以为自己在管全平台。 */
 const tenantLabel = computed(() => currentTenantId() || 'default')
 
@@ -104,23 +117,54 @@ function detailText(raw: string | null): string {
   }
 }
 
-/** 拉三块数据。一次 Promise.all 并发，任一失败整页报错（admin 页面数据小，全量重拉最简单） */
+/**
+ * 拉用户与用量两块。审计单独走 loadAudits（要能独立翻页），
+ * 所以这里不再 Promise.all 三块——审计翻页失败不该把用户列表一起打成空白。
+ */
 async function load() {
   loading.value = true
   try {
-    const [usersRes, usageRes, auditRes] = await Promise.all([
+    const [usersRes, usageRes] = await Promise.all([
       request<{ data: AdminUserRow[] }>('/api/admin/users'),
-      request<{ totals: typeof usageTotals.value; byModel: typeof usageByModel.value }>('/api/admin/usage'),
-      request<{ data: AdminAuditRow[] }>('/api/admin/audit?limit=30')
+      request<{ totals: typeof usageTotals.value; byModel: typeof usageByModel.value }>('/api/admin/usage')
     ])
     users.value = usersRes.data ?? []
     usageTotals.value = usageRes.totals
     usageByModel.value = usageRes.byModel ?? []
-    audits.value = auditRes.data ?? []
   } catch (e: any) {
     MessagePlugin.error(e?.message || '加载管理数据失败')
   } finally {
     loading.value = false
+  }
+  // 审计与上面两块互不依赖：单独拉，失败只影响这一块
+  await loadAudits(auditPage.value)
+}
+
+/**
+ * 拉指定页的全局审计。
+ * total/totalPages/hasMore 全部以服务端 COUNT 为准——前端拿当前页长度猜 total
+ * 只在「最后一页」正确，一旦有并发写入就错。
+ */
+async function loadAudits(target: number) {
+  const page = Math.max(1, Math.floor(target) || 1)
+  auditLoading.value = true
+  try {
+    const res = await request<{ data: AdminAuditRow[]; page?: { page: number; total: number; totalPages: number; hasMore: boolean } }>(
+      `/api/admin/audit?page=${page}&pageSize=${AUDIT_PAGE_SIZE}`
+    )
+    audits.value = res.data ?? []
+    auditPage.value = res.page?.page ?? page
+    auditTotal.value = res.page?.total ?? audits.value.length
+    auditTotalPages.value = res.page?.totalPages ?? 1
+    auditHasMore.value = Boolean(res.page?.hasMore)
+    // 越界页（记录被删/数据变少）：回退到最后一页重拉，避免停在空白页
+    if (!audits.value.length && auditTotal.value > 0 && page > 1) {
+      await loadAudits(auditTotalPages.value)
+    }
+  } catch (e: any) {
+    MessagePlugin.error(e?.message || '加载审计记录失败')
+  } finally {
+    auditLoading.value = false
   }
 }
 
@@ -238,15 +282,28 @@ defineExpose({ load })
     <t-table :data="usageByModel" :columns="usageColumns" row-key="model" size="small" :bordered="false"
       :scroll="{ x: 480 }" />
 
-    <!-- 块三：全局审计（最近 30 条，含全部用户） -->
-    <h4 class="admin-panel__title">全局审计（最近 {{ audits.length }} 条）</h4>
-    <t-table :data="audits" :columns="auditColumns" :loading="loading" row-key="id" size="small"
+    <!-- 块三：全局审计（服务端分页，含全部用户） -->
+    <div class="admin-panel__head">
+      <h4 class="admin-panel__title">全局审计（共 {{ auditTotal }} 条）</h4>
+      <!-- 分页条：只有一页时整条不渲染，免得占位置又没东西点 -->
+      <div v-if="auditTotalPages > 1" class="admin-panel__pager">
+        <t-button variant="text" size="small" :disabled="auditPage <= 1 || auditLoading" @click="loadAudits(auditPage - 1)">上一页</t-button>
+        <span class="admin-panel__pager-info">第 {{ auditPage }} / {{ auditTotalPages }} 页</span>
+        <t-button variant="text" size="small" :disabled="!auditHasMore || auditLoading" @click="loadAudits(auditPage + 1)">下一页</t-button>
+      </div>
+    </div>
+    <t-table :data="audits" :columns="auditColumns" :loading="auditLoading" row-key="id" size="small"
       :bordered="false" max-height="260" :scroll="{ x: 630 }">
       <template #auditTimeCell="{ row }">{{ fmt(row.createdAt) }}</template>
       <template #detailCell="{ row }">
         <span class="admin-panel__detail" :title="detailText(row.detail)">{{ detailText(row.detail) }}</span>
       </template>
     </t-table>
+    <div v-if="auditTotalPages > 1" class="admin-panel__pager admin-panel__pager--foot">
+      <t-button variant="text" size="small" :disabled="auditPage <= 1 || auditLoading" @click="loadAudits(auditPage - 1)">上一页</t-button>
+      <span class="admin-panel__pager-info">第 {{ auditPage }} / {{ auditTotalPages }} 页 · 每页 {{ AUDIT_PAGE_SIZE }} 条</span>
+      <t-button variant="text" size="small" :disabled="!auditHasMore || auditLoading" @click="loadAudits(auditPage + 1)">下一页</t-button>
+    </div>
   </div>
 </template>
 
@@ -282,6 +339,27 @@ defineExpose({ load })
   font-weight: 600;
   margin-right: 4px;
   color: var(--td-brand-color);
+}
+.admin-panel__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--td-comp-margin-m);
+}
+.admin-panel__pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+/* 底部那条与表格贴紧，标题旁那条跟标题同基线 */
+.admin-panel__pager--foot {
+  justify-content: flex-end;
+  margin-top: var(--td-comp-margin-xs);
+}
+.admin-panel__pager-info {
+  font-size: 12px;
+  color: var(--td-text-color-secondary);
+  white-space: nowrap;
 }
 .admin-panel__detail {
   display: inline-block;
