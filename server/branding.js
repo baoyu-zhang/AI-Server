@@ -67,7 +67,8 @@ const DEFAULT_BRANDING = Object.freeze({
     knowledge: '知识库文档'
   }),
   panels: Object.freeze({
-    candidates: true
+    candidates: true,
+    jobseeker: true
   })
 })
 
@@ -125,7 +126,7 @@ function normalize(raw) {
   }
   // panels 用 === false 判断：只有客户明确写 false 才隐藏，写错类型时保持显示，
   // 避免一个手误让功能页签凭空消失、被当成 bug 报上来。
-  result.panels = { candidates: panels.candidates !== false }
+  result.panels = { candidates: panels.candidates !== false, jobseeker: panels.jobseeker !== false }
   return result
 }
 

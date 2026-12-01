@@ -21,6 +21,10 @@
       <t-tab-panel v-if="showOrders" value="orders" label="订单">
         <OrderPanel ref="orderRef" @ask="forwardAsk" />
       </t-tab-panel>
+      <!-- 求职场景的业务面板：诊断 / 改写草稿 / 题库 / 练习记录 -->
+      <t-tab-panel v-if="showJobseeker" value="jobseeker" label="求职助手">
+        <JobseekerPanel ref="jobseekerRef" @ask="forwardAsk" />
+      </t-tab-panel>
       <!-- 记忆是 AI 在对话里自动追加的，留在聊天页才能立刻看到刚记住的事实 -->
       <t-tab-panel value="memory" label="记忆">
         <MemoryPanel ref="memoryRef" />
@@ -34,6 +38,7 @@ import { ref, watch, computed } from 'vue'
 import DocPanel from './DocPanel.vue'
 import CandidatePanel from './CandidatePanel.vue'
 import OrderPanel from './OrderPanel.vue'
+import JobseekerPanel from './JobseekerPanel.vue'
 import MemoryPanel from './MemoryPanel.vue'
 import { branding, term, businessPanelId } from '../config/branding'
 
@@ -46,13 +51,14 @@ const emit = defineEmits<{ ask: [text: string] }>()
 const panelId = computed(() => businessPanelId())
 const showCandidates = computed(() => panelId.value === 'candidates' && branding.panels.candidates)
 const showOrders = computed(() => panelId.value === 'orders')
+const showJobseeker = computed(() => panelId.value === 'jobseeker' && branding.panels.jobseeker)
 
 /**
  * 导航在 ChatView 顶部的面板切换器，这里只渲染当前面板；
  * 内部 t-tabs 保留用于内容切换与缓存，但 nav 隐藏。
  */
 const props = defineProps<{
-  activeTab?: 'docs' | 'candidates' | 'orders' | 'memory'
+  activeTab?: 'docs' | 'candidates' | 'orders' | 'jobseeker' | 'memory'
 }>()
 
 const tab = ref(props.activeTab || 'docs')
@@ -63,10 +69,13 @@ watch(() => props.activeTab, value => {
 })
 const docRef = ref<InstanceType<typeof DocPanel> | null>(null)
 const candRef = ref<InstanceType<typeof CandidatePanel> | null>(null)
+const jobseekerRef = ref<InstanceType<typeof JobseekerPanel> | null>(null)
 const memoryRef = ref<InstanceType<typeof MemoryPanel> | null>(null)
 
 function onDocsChanged() {
   void candRef.value?.load()
+  // 上传新简历 / JD 后，求职面板的下拉框也要跟着刷新
+  void jobseekerRef.value?.load()
 }
 
 function forwardAsk(text: string) {
@@ -76,6 +85,7 @@ function forwardAsk(text: string) {
 function onTabChange(value: string | number) {
   // 分数与状态是对话里改的，切过来必须重拉
   if (value === 'candidates') void candRef.value?.load()
+  if (value === 'jobseeker') void jobseekerRef.value?.load()
   // 记忆同理，AI 会在对话中自动追加
   if (value === 'memory') void memoryRef.value?.load()
 }
@@ -83,6 +93,7 @@ function onTabChange(value: string | number) {
 defineExpose({
   loadDocuments: () => docRef.value?.loadDocuments(),
   loadCandidates: () => candRef.value?.load(),
+  loadJobseeker: () => jobseekerRef.value?.load(),
   loadMemory: () => memoryRef.value?.load()
 })
 </script>

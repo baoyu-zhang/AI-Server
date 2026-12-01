@@ -338,16 +338,19 @@ const docDrawerVisible = ref(false)
  * 现在导航放到顶部，聊天区常驻，面板按需从右侧展开（420px 宽）。
  * 面板选项与 SidePanel 的 t-tab-panel value 一一对应；业务面板按场景渲染。
  */
-type PanelValue = 'docs' | 'candidates' | 'orders' | 'memory'
+type PanelValue = 'docs' | 'candidates' | 'orders' | 'jobseeker' | 'memory'
 const panelOptions = computed(() => {
   const items: { value: PanelValue; label: string }[] = [{ value: 'docs', label: '文档' }]
-  // 业务面板按场景声明渲染：招聘显示候选人，订单显示订单，其他场景不显示。
+  // 业务面板按场景声明渲染：招聘显示候选人，订单显示订单，求职显示求职助手。
   const panelId = businessPanelId()
   if (panelId === 'candidates' && branding.panels.candidates) {
     items.push({ value: 'candidates', label: term('candidate') })
   }
   if (panelId === 'orders') {
     items.push({ value: 'orders', label: '订单' })
+  }
+  if (panelId === 'jobseeker' && branding.panels.jobseeker) {
+    items.push({ value: 'jobseeker', label: '求职助手' })
   }
   items.push({ value: 'memory', label: '记忆' })
   return items

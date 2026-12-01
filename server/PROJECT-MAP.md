@@ -75,6 +75,7 @@
 | `webhook-store.js` | 196 | 事件回推（HMAC-SHA256 签名 + SSRF 防护）；**订阅 event-bus**：run.finished / approval.pending 的投递方 |
 | `event-bus.js` | 136 | 手写 EventEmitter + 进程内总线（单例 bus）：监听器异常隔离、快照遍历；业务代码发领域事件，通知类订阅方（webhook）挂总线上，主链路不依赖通知模块 |
 | `pagination.js` | 73 | 分页参数夹紧 + 页元信息（纯函数）；page/pageSize 偏移分页的统一口径（/api/audit、/api/admin/audit、/api/candidates） |
+| `scenario-tools/jobseeker/` | 4 文件 | 第四场景「求职简历与面试助手」：诊断 / 改写草稿 / 出题 / 答题反馈四工具，双层反幻觉闸门（原文证据 + 新数字拦截），业务记录落 jobseeker.json |
 | `candidates-store.js` | — | （见第 3 层） |
 
 ### 第 5 层：运维与交付（不碰业务，出事时兜底）

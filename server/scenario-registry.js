@@ -190,6 +190,43 @@ const SCENARIOS = {
     businessPanel: 'orders',
     // 订单主体是结构化数据，落 orders.json（见 scenario-tools/order/orders-store.js）
     storeFile: { default: 'orders.json', env: 'ORDERS_STORE_FILE' }
+  },
+
+  // 第四个场景：视角反转——服务的是应聘者本人，不是 HR。
+  // 故意复用 candidateId / jobId 两个字段名：文档解析、RAG 过滤、userId 隔离
+  // 全部可以直接复用，业务差异只在插件的提示词和 JSON 业务表里。
+  // 字段名对使用者不可见：bizFieldLabels 把它们显示成「简历标识 / 岗位标识」。
+  jobseeker: {
+    id: 'jobseeker',
+    label: '求职简历与面试助手',
+    bizFields: ['candidateId', 'jobId'],
+    bizAttributes: [],
+    docTypes: ['resume', 'jd', 'other'],
+    docTypeLabels: {
+      resume: '我的简历',
+      jd: '目标岗位 JD',
+      other: '其他材料'
+    },
+    bizFieldLabels: {
+      candidateId: '简历标识',
+      jobId: '岗位标识'
+    },
+    required: {
+      resume: 'candidateId',
+      jd: 'jobId'
+    },
+    entityField: 'candidateId',
+    referenceField: 'jobId',
+    entityDocType: 'resume',
+    referenceDocType: 'jd',
+    // 这两个端点由 jobseeker 插件注册，字段名与上面两个 Field 对应
+    entityEndpoint: '/api/resumes',
+    referenceEndpoint: '/api/jobs',
+    entityLabelField: 'name',
+    referenceLabelField: 'jobId',
+    // 独立业务面板：诊断 / 草稿 / 题目 / 练习记录
+    businessPanel: 'jobseeker',
+    storeFile: { default: 'jobseeker.json', env: 'JOBSEEKER_STORE_FILE' }
   }
 }
 

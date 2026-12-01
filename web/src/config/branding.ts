@@ -86,7 +86,7 @@ export interface Branding {
   termsUrl: string
   privacyUrl: string
   terminology: Terminology
-  panels: { candidates: boolean }
+  panels: { candidates: boolean; jobseeker: boolean }
   license: LicensePublic
   scenario: ScenarioInfo
 }
@@ -107,7 +107,7 @@ export const DEFAULT_BRANDING: Branding = {
   termsUrl: '',
   privacyUrl: '',
   terminology: { candidate: '候选人', resume: '简历', job: '岗位 JD', knowledge: '知识库文档' },
-  panels: { candidates: true },
+  panels: { candidates: true, jobseeker: true },
   scenario: {
     id: 'recruitment',
     label: '招聘简历初筛',
@@ -236,6 +236,7 @@ export async function loadBranding(): Promise<void> {
     const panels = src.panels
     if (panels && typeof panels === 'object') {
       branding.panels.candidates = (panels as Record<string, unknown>).candidates !== false
+      branding.panels.jobseeker = (panels as Record<string, unknown>).jobseeker !== false
     }
     const license = src.license
     if (license && typeof license === 'object') {

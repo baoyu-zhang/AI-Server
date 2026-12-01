@@ -446,5 +446,8 @@ async function scoreResumeAgainstJD({ candidateId, jobId, query = '岗位要求 
 module.exports = {
   scoreResumeAgainstJD,
   RUBRIC, // 导出给评测脚本：断言时要用同一套维度和权重
+  // 反幻觉闸门复用给求职场景（诊断/改写/出题都要校验"这句话真的在原文里"）。
+  // 这里导出而不是复制一份：两份实现一旦漂移，两个场景的防线会各自失效。
+  verifyEvidence,
   modelId: MODEL_JUDGE
 }
