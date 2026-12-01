@@ -2069,7 +2069,13 @@ async function initHistory() {
 // 拆路由后 ChatView 挂载即意味着已登录（壳的登录门挡着），
 // 这里直接拉历史和模型，替代原来对 authed 的 watch
 onMounted(() => {
-  void initHistory(); void loadModels()
+  void initHistory().then(async () => {
+    // 本地快照可能把长工具结果存成「无输出」，刷新后仍是执行中。
+    // 历史恢复（loadThread）本身已带服务端结果，没恢复时才需要这次补齐。
+    if (chatStore.loading) return
+    if (await waitForEngine()) void reconcileToolResultsFromServer(threadId.value)
+  })
+  void loadModels()
   // 深链：?panel=jobseeker 等直接展开对应面板（白名单校验，非法值忽略）。
   // 用途：从别处分享链接进来免得用户再手点一次；面板仍按场景渲染，指定不可用的值也不会显示。
   const wanted = router.currentRoute.value.query.panel
