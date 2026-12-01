@@ -2023,7 +2023,16 @@ async function initHistory() {
 
 // 拆路由后 ChatView 挂载即意味着已登录（壳的登录门挡着），
 // 这里直接拉历史和模型，替代原来对 authed 的 watch
-onMounted(() => { void initHistory(); void loadModels() })
+onMounted(() => {
+  void initHistory(); void loadModels()
+  // 深链：?panel=jobseeker 等直接展开对应面板（白名单校验，非法值忽略）。
+  // 用途：从别处分享链接进来免得用户再手点一次；面板仍按场景渲染，指定不可用的值也不会显示。
+  const wanted = router.currentRoute.value.query.panel
+  if (typeof wanted === 'string' && panelOptions.value.some(p => p.value === wanted)) {
+    activePanel.value = wanted as PanelValue
+    if (isNarrow.value) docDrawerVisible.value = true
+  }
+})
 setAuthResetHandler(resetChatState)
 
 // 会话时间：今天只给时分（下拉里空间有限），更早给月-日
