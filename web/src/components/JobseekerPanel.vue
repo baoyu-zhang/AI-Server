@@ -27,6 +27,8 @@
       </div>
     </div>
 
+    <!-- 记录区独立滚动：头部/操作按钮固定，长诊断（8 处）不会把下面内容顶出面板 -->
+    <div class="js-scroll">
     <div v-if="loading" class="js-empty"><t-loading size="small" /></div>
     <template v-else>
       <div v-if="!hasAny" class="js-empty">还没有记录。上传简历和 JD 后，用上面的按钮让 AI 跑第一轮。</div>
@@ -113,6 +115,7 @@
         </div>
       </template>
     </template>
+    </div>
   </div>
 </template>
 
@@ -208,7 +211,20 @@ defineExpose({ load })
 </script>
 
 <style scoped>
-.js-panel { padding: 4px 2px 12px; }
+.js-panel {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 4px 2px 12px;
+  box-sizing: border-box;
+}
+/* 头部与操作区固定，记录区自己滚；不做这层，8 处长诊断会把底部顶出面板且无法滚动 */
+.js-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 .js-panel__head { display: flex; align-items: center; justify-content: space-between; }
 .js-panel__title { font-size: var(--td-font-size-title-small); font-weight: 500; color: var(--color-text-primary); }
 .js-panel__notice {
