@@ -69,6 +69,7 @@ watch(() => props.activeTab, value => {
 })
 const docRef = ref<InstanceType<typeof DocPanel> | null>(null)
 const candRef = ref<InstanceType<typeof CandidatePanel> | null>(null)
+const orderRef = ref<InstanceType<typeof OrderPanel> | null>(null)
 const jobseekerRef = ref<InstanceType<typeof JobseekerPanel> | null>(null)
 const memoryRef = ref<InstanceType<typeof MemoryPanel> | null>(null)
 
@@ -90,11 +91,21 @@ function onTabChange(value: string | number) {
   if (value === 'memory') void memoryRef.value?.load()
 }
 
+// 对话里的工具会写业务数据（诊断/草稿/题库、候选人状态、订单），但面板在挂载后不会
+// 自动重拉。每轮 run 结束时统一刷新一次当前场景的业务面板，避免"结果已落库、界面
+// 还显示还没有记录"。只刷业务面板，文档/记忆有自己的触发时机。
+function reloadBusinessPanel() {
+  void candRef.value?.load()
+  void jobseekerRef.value?.load()
+  void orderRef.value?.load()
+}
+
 defineExpose({
   loadDocuments: () => docRef.value?.loadDocuments(),
   loadCandidates: () => candRef.value?.load(),
   loadJobseeker: () => jobseekerRef.value?.load(),
-  loadMemory: () => memoryRef.value?.load()
+  loadMemory: () => memoryRef.value?.load(),
+  reloadBusinessPanel
 })
 </script>
 

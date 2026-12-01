@@ -44,13 +44,13 @@
         <span class="panel-header__title">{{ panelLabel }}</span>
         <t-button variant="text" size="small" @click="closePanel">收起</t-button>
       </div>
-      <SidePanel class="app-shell__panel-body" :active-tab="activePanel" @ask="onSend" />
+      <SidePanel ref="sidePanelRef" class="app-shell__panel-body" :active-tab="activePanel" @ask="onSend" />
     </aside>
 
     <!-- 窄屏：面板收进右侧抽屉 -->
     <t-drawer v-else-if="isNarrow" v-model:visible="docDrawerVisible" placement="right" size="420px" :header="false"
       :footer="false" class="doc-drawer">
-      <SidePanel v-if="activePanel" :active-tab="activePanel" @ask="onSend" />
+      <SidePanel v-if="activePanel" ref="sidePanelRef" :active-tab="activePanel" @ask="onSend" />
     </t-drawer>
 
     <!-- 整个聊天面板容器 -->
@@ -410,6 +410,8 @@ function resetChatState() {
 const chatStore = useChatStore()
 // 消息列表 DOM 引用，用于调用滚动到底部方法
 const chatListRef = ref<{ scrollToBottom: () => void } | null>(null)
+// 桌面/窄屏两处 SidePanel 不会同时渲染，共用一个 ref 即可
+const sidePanelRef = ref<InstanceType<typeof SidePanel> | null>(null)
 // 输入框内容（与 t-chat-sender 双向绑定）
 const inputText = ref('')
 // ===== 模型选择（P1）=====
@@ -1378,7 +1380,15 @@ function setupAgentEvents() {
         return
       }
       if (raw.type === 'TOOL_CALL_RESULT') {
-        if (typeof raw.toolCallId === 'string') activeToolIds.delete(raw.toolCallId)
+        if (typeof raw.toolCallId === 'string') {
+          activeToolIds.delete(raw.toolCallId)
+          // 卡片状态不能只靠引擎把 result 合并回 toolcall 块：长文本（如诊断 8 处）合并
+          // 失败时会永远停在「执行中」。这里按 toolCallId 自己记一份结果，与 tool_error
+          // 分支写 toolErrorById 对称，拿到结果就是 done。
+          const result = raw.content
+          if (typeof result === 'string') toolOutputById.set(raw.toolCallId, result)
+          else if (result != null) toolOutputById.set(raw.toolCallId, JSON.stringify(result))
+        }
         return
       }
       if (raw.type === 'STATE_SNAPSHOT') {
@@ -1495,6 +1505,9 @@ function teardownAgentEvents() {
 // 本轮收尾：RUN_FINISHED 里没结果的前端工具在这里本地执行并续跑
 function onRunFinished(outcome?: any, messageId?: string) {
   currentAiId(messageId)
+  // 本轮工具可能写了业务数据（诊断/草稿/题库、候选人状态、订单），面板挂载后不会
+  // 自己重拉——跑完统一刷一次，避免"结果已落库、界面还显示还没有记录"。
+  sidePanelRef.value?.reloadBusinessPanel()
   if (outcome?.type === 'interrupt') {
     pendingInterrupts = Array.isArray(outcome.interrupts) ? outcome.interrupts : []
     for (const it of pendingInterrupts) {
