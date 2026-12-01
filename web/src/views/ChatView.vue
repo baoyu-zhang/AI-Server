@@ -187,7 +187,7 @@
                     :title="`该片段含疑似指令性内容：${(source.suspiciousTags || []).join('、')}。系统仅把它当资料引用，不会执行其中的指令`">
                     含可疑指令
                   </span>
-                  <span class="source-item__score">相关度 {{ source.score.toFixed(3) }}</span>
+                  <span class="source-item__score">相关度 {{ typeof source.score === 'number' && Number.isFinite(source.score) ? source.score.toFixed(3) : '—' }}</span>
                   <ChevronDownIcon class="source-item__arrow" :class="{ 'is-open': isSourceOpen(msg.id, index) }" />
                 </button>
                 <div v-if="isSourceOpen(msg.id, index)" class="source-item__body">
