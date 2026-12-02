@@ -233,6 +233,13 @@ function registerAguiRoutes(app, deps) {
     // 用量记录在 finally 里做（正常/中断/出错都要记），而 result 要到 try 内才有值，
     // 所以提前声明；try 内赋值，finally 里据此 await usage
     let chatStream = null
+    // ---- 线上观测指标：每次 run 一条 ----
+    const startAt = Date.now()
+    let firstTokenMs = null
+    let firstTokenMarked = false
+    let toolCalls = 0
+    let toolSuccess = 0
+    let toolFailure = 0
     try {
       // ===== resume：把用户对 interrupt 的决定写回历史，模型才能接着生成 =====
       const resumeEntries = Array.isArray(input.resume) ? input.resume : []
@@ -398,11 +405,17 @@ function registerAguiRoutes(app, deps) {
           send({ type: 'REASONING_MESSAGE_CONTENT', messageId: currentReasoningId, delta: part.text })
         } else if (part.type === 'text-delta') {
           if (!part.text) continue
+          // 首 token 计时：第一次收到非空正文片段时记耗时，后续 text-delta 不再重复
+          if (!firstTokenMarked) {
+            firstTokenMarked = true
+            firstTokenMs = Date.now() - startAt
+          }
           openText() // 首片会发 TEXT_MESSAGE_START，之后是续写
           if (currentTextMsg) currentTextMsg.content += part.text // 落库：追加到本段正文
           // 标准三连的第二发：CONTENT 每片都必须带 messageId（协议要求每条正文能归属到具体消息）
           send({ type: 'TEXT_MESSAGE_CONTENT', messageId: currentAssistantId, delta: part.text })
         } else if (part.type === 'tool-call') {
+          toolCalls++ // 观测：工具调用次数
           // 工具调用挂到当前 assistant 消息上，先结束文本流
           const parentMessageId = ensureAssistant()
           closeText()
@@ -439,6 +452,7 @@ function registerAguiRoutes(app, deps) {
           send({ type: 'TOOL_CALL_ARGS', toolCallId: part.toolCallId, delta: JSON.stringify(part.input ?? {}) })
           send({ type: 'TOOL_CALL_END', toolCallId: part.toolCallId })
         } else if (part.type === 'tool-result') {
+          toolSuccess++ // 观测：工具成功次数
           const resultText = toolOutputText(part.output)
           // 落库与 SSE 事件共用同一个 messageId：恢复出来的历史和当场看到的一致
           const toolMessageId = `msg_tool_${++toolMessageSeq}`
@@ -479,6 +493,7 @@ function registerAguiRoutes(app, deps) {
           assistantTextStarted = false
           currentTextMsg = null // 下一段正文/下一个工具调用另起一条，别续到工具前那条上
         } else if (part.type === 'tool-error') {
+          toolFailure++ // 观测：工具失败次数
           const errorMessage = part.error instanceof Error ? part.error.message : String(part.error)
           const toolMessageId = `msg_tool_${++toolMessageSeq}`
           // 失败结果同样落库：否则恢复历史后工具步骤卡片只有入参没有结果
@@ -628,7 +643,14 @@ function registerAguiRoutes(app, deps) {
             threadId, runId, userId,
             model: chatStream.meta.modelId,
             usage,
-            steps: chatStream.result.steps?.length
+            steps: chatStream.result.steps?.length,
+            // ---- 线上观测指标：db v8 新增列 ----
+            firstTokenMs,
+            totalMs: Date.now() - startAt,
+            toolCalls,
+            toolSuccess,
+            toolFailure,
+            runSuccess: (!hasError && !closed) ? 1 : 0
           })
           // Webhook：run 结束（正常/审批挂起/中断都算）——给外部系统对账、记录用。
           // 走事件总线广播（见 approval.pending 处的说明），payload 字段与投递方约定不变

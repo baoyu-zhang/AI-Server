@@ -8,6 +8,8 @@
  * 另行把关租户管理），底座的 index.js 保留挂载点与中间件顺序不变。
  */
 const { parsePageQuery, pageMeta } = require('../pagination')
+const { getRunObservability } = require('../usage-store')
+const { getRerankStatus, describeEmbeddingMode } = require('../rag-vector')
 
 function registerAdminRoutes(app, deps) {
   const { requireAuth, requireAdmin, db, setUserQuota, recordAudit } = deps
@@ -104,6 +106,25 @@ function registerAdminRoutes(app, deps) {
       res.json({ ok: true, totals, byModel })
     } catch (err) {
       console.error('读取全局用量失败', err)
+      res.status(500).json({ error: err.message })
+    }
+  })
+
+  // 线上观测指标：近 7 天聚合 + 底座能力状态（给运维/产品看板用）
+  // ?days=N 可指定回溯天数（默认 7，上限 30）
+  app.get('/api/admin/stats', requireAuth, requireAdmin, (req, res) => {
+    if (req.user.authType !== 'session') return res.status(403).json({ error: '管理操作请用网页登录后进行' })
+    try {
+      const days = Math.min(Math.max(Number(req.query.days) || 7, 1), 30)
+      res.json({
+        ok: true,
+        observability: getRunObservability(days),
+        rerank: getRerankStatus(),
+        embedding: describeEmbeddingMode(),
+        timestamp: Date.now()
+      })
+    } catch (err) {
+      console.error('读取观测指标失败', err)
       res.status(500).json({ error: err.message })
     }
   })

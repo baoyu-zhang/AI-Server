@@ -185,7 +185,7 @@ CREATE INDEX IF NOT EXISTS idx_webhooks_user ON webhooks(user_id);
 // 遇到已经存在的列就会报 duplicate column。探测一次即可兼容所有历史库，
 // 这是「版本化」与「幂等」两道保险叠加，不是冗余。
 // ===========================================================================
-const SCHEMA_VERSION = 7
+const SCHEMA_VERSION = 8
 
 /**
  * 列不存在才执行 DDL。
@@ -353,6 +353,33 @@ const MIGRATIONS = [
       `)
       targetDb.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_run ON model_usage(run_id);')
       console.log('[db] v7 model_usage.run_id 唯一索引已建立（历史重复已清理）')
+    }
+  },
+  {
+    version: 8,
+    name: 'model_usage 加线上观测指标（首 token 耗时、总耗时、工具调用统计、run 成败）',
+    up() {
+      // ===== 为什么一次性加这么多列 =====
+      // 这些都是"每次 run 只写一次、admin 侧聚合查询用"的指标——拆开做多次迁移
+      // 启动时会多跑 N 次 addColumnIfMissing，启动时间线性涨；一次性加齐幂等函数
+      // 探测完所有列后就跳过，对已有库零影响。
+      const cols = [
+        ['first_token_ms',    'ALTER TABLE model_usage ADD COLUMN first_token_ms INTEGER;'],
+        ['total_ms',          'ALTER TABLE model_usage ADD COLUMN total_ms INTEGER;'],
+        ['tool_calls_count',  'ALTER TABLE model_usage ADD COLUMN tool_calls_count INTEGER NOT NULL DEFAULT 0;'],
+        ['tool_success_count','ALTER TABLE model_usage ADD COLUMN tool_success_count INTEGER NOT NULL DEFAULT 0;'],
+        ['tool_failure_count','ALTER TABLE model_usage ADD COLUMN tool_failure_count INTEGER NOT NULL DEFAULT 0;'],
+        ['run_success',       'ALTER TABLE model_usage ADD COLUMN run_success INTEGER NOT NULL DEFAULT 1;']
+      ]
+      let added = 0
+      for (const [name, ddl] of cols) {
+        if (addColumnIfMissing('model_usage', name, ddl)) added++
+      }
+      if (added > 0) {
+        console.log(`[db] v8 model_usage 观测指标列已补齐（新增 ${added} 列）`)
+      } else {
+        console.log('[db] v8 model_usage 观测指标列已存在，跳过')
+      }
     }
   }
 ]
