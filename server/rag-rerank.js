@@ -28,6 +28,8 @@
 const DEFAULT_MODEL = 'Xenova/bge-reranker-v2-m3';
 const RAG_RERANK_ENABLED = process.env.RAG_RERANK_ENABLED === '1';
 const RAG_RERANK_MODEL = process.env.RAG_RERANK_MODEL || DEFAULT_MODEL;
+// pipeline 初始化超时（毫秒）：内网连不上时 fetch 可能挂几十秒，超时直接降级
+const PIPELINE_INIT_TIMEOUT_MS = Math.max(5000, Number(process.env.RAG_RERANK_INIT_TIMEOUT_MS) || 15000);
 
 let rerankPipeline = null;
 let pipelineInitPromise = null;
@@ -48,24 +50,47 @@ async function getRerankPipeline() {
 
   if (!pipelineInitPromise) {
     pipelineInitPromise = (async () => {
-      try {
-        const { pipeline, env: tfmEnv } = require('@xenova/transformers');
-        // 和 embedding 统一：allowRemoteModels 默认由 embedding-local 管控，
-        // 只有显式 RAG_RERANK_ALLOW_DOWNLOAD=1 或 EMBEDDING_ALLOW_DOWNLOAD=1 时才联网拉 rerank 模型。
-        // 但 env 是模块级单例，embedding-local 已经设过 allowRemoteModels，这里只在它允许时才放行。
-        const allow = process.env.RAG_RERANK_ALLOW_DOWNLOAD === '1' ||
-                      process.env.EMBEDDING_ALLOW_DOWNLOAD === '1';
-        if (allow) tfmEnv.allowRemoteModels = true;
+      // 给 pipeline 初始化加超时保护：
+      //   allowRemoteModels=true 但内网连不上时，transformers.js 内部的 fetch 可能挂几十秒
+      //   (TCP 连接超时由 OS 决定，没有应用层兜底)。
+      //   用 Promise.race 包一层，超时直接降级，不再等。
+      // 注意：Promise.race 只选最先 resolve 的，但**不会**取消另一个 Promise 的底层操作——
+      //   如果 pipeline 内部的 fetch 真挂住了，即使 timeout 先 resolve，那个 socket 还是会在后台等到 OS 超时。
+      //   好在这对 Express 服务器无影响（只是多占一个连接，不阻塞任何请求）。
+      let settled = false;
+      const init = (async () => {
+        try {
+          const { pipeline, env: tfmEnv } = require('@xenova/transformers');
+          const allow = process.env.RAG_RERANK_ALLOW_DOWNLOAD === '1' ||
+                        process.env.EMBEDDING_ALLOW_DOWNLOAD === '1';
+          if (allow) tfmEnv.allowRemoteModels = true;
 
-        // quantized: true → 用 8-bit 量化，内存减半（~115MB vs 230MB），精度损失 <1%
-        rerankPipeline = await pipeline('text-classification', RAG_RERANK_MODEL, { quantized: true });
-        console.log(`[rerank] pipeline 初始化成功：${RAG_RERANK_MODEL}`);
-        return rerankPipeline;
-      } catch (err) {
-        console.warn(`[rerank] pipeline 初始化失败，降级跳过：${err.message}`);
-        rerankPipeline = null; // 标记不可用，后续调用不再重试
-        return null;
-      }
+          // quantized: true → 8-bit 量化，内存减半
+          rerankPipeline = await pipeline('text-classification', RAG_RERANK_MODEL, { quantized: true });
+          console.log(`[rerank] pipeline 初始化成功：${RAG_RERANK_MODEL}`);
+          settled = true;
+          return rerankPipeline;
+        } catch (err) {
+          if (!settled) { // 只在没人抢先 resolve 时记，避免和 timeout 日志打架
+            console.warn(`[rerank] pipeline 初始化失败，降级跳过：${err.message}`);
+          }
+          rerankPipeline = null;
+          settled = true;
+          return null;
+        }
+      })();
+
+      const timeout = new Promise(resolve =>
+        setTimeout(() => {
+          if (!settled) { // init 没 resolve 才打印，否则 init 的 catch 已经给了原因
+            console.warn(`[rerank] pipeline 初始化超时（${PIPELINE_INIT_TIMEOUT_MS}ms），降级跳过`);
+          }
+          rerankPipeline = null;
+          resolve(null);
+        }, PIPELINE_INIT_TIMEOUT_MS)
+      );
+
+      return await Promise.race([init, timeout]);
     })();
   }
   return await pipelineInitPromise;
