@@ -6,6 +6,7 @@ const { pipeline, env } = require('@xenova/transformers'); // 引入 transformer
 // 离线可用性管理：内部会设置 env.allowRemoteModels（默认 false，禁止现场下载几百 MB）。
 // 必须在任何 pipeline() 调用之前引入——放 dotenv 之后，确保 env 变量已加载。
 const local = require('./embedding-local');
+const { rerankCandidates, getRerankStatus } = require('./rag-rerank'); // cross-encoder 重排：双路召回之后精排
 const embeddingPool = require('./embedding-pool'); // worker 线程池：把 CPU 密集的推理挪出主线程
 
 // Hugging Face 官方域名在国内经常不可达，默认走镜像；需要时可用 HF_ENDPOINT 覆盖。
@@ -421,7 +422,16 @@ function fuseRRF(denseHits, keywordHits, topK) {
 async function hybridSearch(query, topK = 3, filter, userId) {
   const pool = Math.max(topK * 4, 20); // 召回池要放大，否则没东西可融
   const { denseHits, keywordHits } = await retrieveCandidates(query, pool, filter, userId);
-  return fuseRRF(denseHits, keywordHits, topK);
+
+  // RRF 融合时不截断：先拿完整融合池，让 cross-encoder 在完整候选里选，再切 topK。
+  // 直接传 pool 大小作为 fuseRRF 的 topK，等于不截断。
+  const fusedAll = fuseRRF(denseHits, keywordHits, pool);
+
+  // cross-encoder 精排：有模型 / 显式开启才跑，否则跳过重排，行为完全等同旧版。
+  const reranked = await rerankCandidates(query, fusedAll);
+
+  // 截断到最终 topK
+  return reranked.slice(0, topK);
 }
 
 /**
@@ -461,9 +471,12 @@ async function searchVectorDebug(query, topK = 3, filter, userId) {
 async function searchWithCandidates(query, topK = 3, filter, userId) {
   const pool = Math.max(topK * 4, 20);
   const candidates = await retrieveCandidates(query, pool, filter, userId);
+  const fusedAll = fuseRRF(candidates.denseHits, candidates.keywordHits, pool);
+  const rerankedAll = await rerankCandidates(query, fusedAll);
   return {
     ...candidates,
-    fused: fuseRRF(candidates.denseHits, candidates.keywordHits, topK)
+    fused: fusedAll.slice(0, topK),
+    fusedReranked: rerankedAll.slice(0, topK)
   };
 }
 
@@ -718,6 +731,7 @@ module.exports = {
   searchVectorDebug, // 带两路排名明细，供本地调试与评测
   searchWithCandidates, // 连两路原始候选一起返回，用于验证 BM25 是否生效、以及后续接 rerank
   getBm25Stats, // 倒排体检：文档数 / 词表大小 / 平均长度
+  getRerankStatus, // 重排开关与 pipeline 就绪状态（给 admin stats 看）
   tokenize, // 导出给单元测试验证分词行为
   getAllItems,
   getDocuments,
