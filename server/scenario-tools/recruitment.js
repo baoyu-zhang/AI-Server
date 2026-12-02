@@ -36,6 +36,20 @@ const {
   updateCandidateStatus
 } = require('../candidates-store')
 
+// 横向对比一次最多 4 人：再多的列在屏幕上要横向滚动，证据文字会被挤成竖条，反而看不清。
+// 前端与后端共用这个上限（接口在响应里回传 limit），避免两边各写一份数字悄悄漂移。
+const COMPARE_LIMIT = 4
+
+/**
+ * 解析分数区间边界。空串、null、非数字一律按"不限"处理。
+ * 不用 Number(raw) 直接判：Number('') === 0，会把 ?minScore= 误当成"只要 0 分以上"。
+ */
+function parseScoreBound(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return null
+  const value = Number(raw)
+  return Number.isFinite(value) ? value : null
+}
+
 /**
  * @param {{userId: string, sessionId: string}} ctx 底座注入的上下文
  */
@@ -112,14 +126,143 @@ function serverTools(ctx) {
         const result = await scoreResumeAgainstJD({ candidateId, jobId, userId })
         // 材料缺失是正常分支而不是异常：告诉模型缺什么，它才能引导用户补材料
         if (!result.ok) return { text: result.text, sources: [] }
-        // 结论写回候选人表——刷新页面后列表里还能看到"这个人上次评了多少分"
-        await recordScore(candidateId, { score: result.score, verdict: result.verdict, jobId }, userId)
+        // 结论写回候选人表——刷新页面后列表里还能看到"这个人上次评了多少分"。
+        // 明细与历史一起落库：批量榜单/横向对比要按四维分数排，重评要能查旧分。
+        await recordScore(candidateId, {
+          score: result.score,
+          verdict: result.verdict,
+          jobId,
+          rawScore: result.rawScore,
+          dimensions: result.dimensions,
+          gate: result.gate,
+          missingEvidence: result.missingEvidence,
+          source: 'single'
+        }, userId)
         return {
           text: result.text,
           sources: result.sources,
           // 下面两个字段不进模型上下文（模型只读 text），留给前端做卡片和表格
           score: result.score,
           verdict: result.verdict
+        }
+      }
+    }),
+
+    // ---- 招聘场景③：批量评估与岗位榜单 ----
+    // 单人评分能跑通不等于招聘者好用：一个岗位几十份简历，逐份点评估要几十轮对话。
+    // 这里只做编排，评分逻辑仍复用 scoreResumeAgainstJD——榜单和单人评分永远不会算出两套分。
+    batchScoreCandidates: tool({
+      description: `按岗位批量评估候选人，返回按匹配度从高到低排序的榜单。
+            用户说"批量评估这个岗位""把候选人排个名""谁最适合这个岗位""这批简历筛一下"时必须调用。
+            只要评估某一个人，用 scoreResumeAgainstJD 而不是本工具。`,
+      inputSchema: z.object({
+        jobId: z.string().describe('岗位标识，必须是 listJobs 返回的 jobId'),
+        status: z.enum(CANDIDATE_STATUS).optional().describe('只评某个状态的候选人，不传评全部'),
+        limit: z.number().int().min(1).max(30).default(20).describe('最多评估多少人，上限 30'),
+        force: z.boolean().default(false).describe('true=连已评分的也重评；默认跳过已评分的人')
+      }),
+      async execute({ jobId, status, limit = 20, force = false }) {
+        // 与 listCandidates 同一套合并口径：向量库决定"谁有简历"，JSON 表决定状态和分数。
+        // 两路都按 userId 圈定，批量操作绝不能跨用户改别人的候选人。
+        const [resumes, records] = await Promise.all([
+          getCandidates(userId),
+          listCandidateRecords({ userId })
+        ])
+        const byId = new Map(records.map(item => [item.candidateId, item]))
+        let targets = resumes
+          .filter(resume => (byId.get(resume.key)?.jobId || resume.jobId || '') === jobId)
+          .map(resume => {
+            const record = byId.get(resume.key)
+            return {
+              candidateId: resume.key,
+              name: record?.name || String(resume.fileName || resume.key).replace(/\.[^.]+$/, ''),
+              status: record?.status || '待登记',
+              lastScore: record?.lastScore ?? null
+            }
+          })
+        if (status) targets = targets.filter(item => item.status === status)
+        if (!targets.length) {
+          return { text: `岗位「${jobId}」下没有可评估的候选人`, ranking: [], failures: [], summary: { total: 0 } }
+        }
+
+        // 幂等：默认跳过已评分的人。批量评分一次调用就是几十次模型请求，
+        // 用户重复点一次不该把同样的钱再花一遍；确实要重评（比如简历更新了）就传 force。
+        const pending = targets.filter(item => force || item.lastScore == null)
+        const skipped = targets.filter(item => !force && item.lastScore != null)
+        const selected = pending.slice(0, limit)
+        const results = []
+        const failures = []
+
+        // 并发控制在 2：每次评分内部已经并发发 4 路检索 + 1 次模型调用，
+        // 再开 10 路会把内网模型网关打满（30 坐席共用）。失败隔离在这里做：
+        // 一个人的材料缺失只记一条失败，不能让整批中断——招聘者要的是"剩下的先评完"。
+        const CONCURRENCY = 2
+        let cursor = 0
+        async function worker() {
+          while (cursor < selected.length) {
+            const item = selected[cursor++]
+            try {
+              const scored = await scoreResumeAgainstJD({ candidateId: item.candidateId, jobId, userId })
+              if (!scored.ok) {
+                failures.push({ candidateId: item.candidateId, name: item.name, reason: scored.text })
+                continue
+              }
+              await recordScore(item.candidateId, {
+                score: scored.score,
+                verdict: scored.verdict,
+                jobId,
+                rawScore: scored.rawScore,
+                dimensions: scored.dimensions,
+                gate: scored.gate,
+                missingEvidence: scored.missingEvidence,
+                source: 'batch'
+              }, userId)
+              results.push({
+                candidateId: item.candidateId,
+                name: item.name,
+                score: scored.score,
+                verdict: scored.verdict,
+                gatePassed: Boolean(scored.gate?.passed),
+                dimensions: (scored.dimensions || []).map(d => ({
+                  key: d.key,
+                  label: d.label,
+                  weight: d.weight,
+                  level: d.level,
+                  points: Number(d.weight) * Number(d.level) / 2
+                })),
+                missingEvidence: scored.missingEvidence || []
+              })
+            } catch (err) {
+              failures.push({ candidateId: item.candidateId, name: item.name, reason: err.message })
+            }
+          }
+        }
+        await Promise.all(Array.from({ length: Math.min(CONCURRENCY, selected.length) }, worker))
+
+        // 排序按最终分（门槛未过已封顶），同分按 id 保证两次运行结果稳定。
+        results.sort((a, b) => b.score - a.score || a.candidateId.localeCompare(b.candidateId))
+        const lines = results.slice(0, 10).map((item, index) => {
+          const detail = item.dimensions.map(d => `${d.label} ${d.points}/${d.weight}`).join(' · ')
+          return `${index + 1}. ${item.name}（${item.candidateId}）${item.score} 分｜${item.verdict}｜${item.gatePassed ? '门槛通过' : '门槛未过'}${detail ? `｜${detail}` : ''}`
+        })
+        const parts = [
+          `岗位「${jobId}」批量评估完成：待评 ${selected.length} 人，成功 ${results.length} 人，失败 ${failures.length} 人，跳过已评分 ${skipped.length} 人。`,
+          lines.length ? `排名（按最终分，门槛未过已封顶）：\n${lines.join('\n')}` : '本次没有成功评分的候选人。'
+        ]
+        if (results.length > 10) parts.push(`其余 ${results.length - 10} 人见结构化榜单（ranking 字段）。`)
+        if (failures.length) {
+          parts.push(`失败名单：${failures.map(item => `${item.candidateId}（${item.reason.slice(0, 40)}）`).join('；')}`)
+        }
+        parts.push('请把榜单原样汇报给招聘者，不要自行调整排名；失败的人如实说明原因。')
+        return {
+          text: parts.join('\n\n'),
+          ranking: results,
+          failures,
+          skipped: skipped.map(item => ({ candidateId: item.candidateId, name: item.name, lastScore: item.lastScore })),
+          summary: {
+            jobId, total: targets.length, selected: selected.length,
+            scored: results.length, failed: failures.length, skipped: skipped.length
+          }
         }
       }
     })
@@ -238,6 +381,9 @@ function routes(ctx) {
               status: record?.status || '待登记',
               lastScore: record?.lastScore ?? null,
               lastVerdict: record?.lastVerdict || '',
+              // 横向对比的选择弹窗要提前告诉用户"这人没有维度明细"，别让人选完才发现。
+              // 一个布尔，几乎不增加列表体积。
+              hasDetail: Array.isArray(record?.lastDimensions) && record.lastDimensions.length > 0,
               fileName: resume.fileName,
               chunkCount: resume.chunkCount,
               updatedAt: record?.updatedAt || resume.createdAt
@@ -245,10 +391,31 @@ function routes(ctx) {
           })
           // 筛选放服务端：前端拿到全量再 filter 也能做，但分页必须在服务端做——
           // 客户端先全量再切片等于分页白做，带宽和内存一点没省。
-          // 筛选（jobId/status）与分页（page/pageSize）共用这一处。
-          const { jobId, status } = req.query
+          // 筛选（jobId/status/分数区间）与分页（page/pageSize）共用这一处。
+          const { jobId, status, minScore, maxScore } = req.query
           if (jobId) data = data.filter(item => item.jobId === jobId)
           if (status) data = data.filter(item => item.status === status)
+
+          // 分数区间：闭区间 [min, max]。未评分的人（lastScore=null）不参与分数筛选——
+          // "找 70~80 分的人"里混进一堆 null 会让人以为筛选坏了。
+          // 空串/非数字按"不限"处理（URL 里 ?minScore= 是常见写法，不该报错）；
+          // 但 min>max 是明确的逻辑矛盾，直接 400 让调用方改条件，而不是静默返回空列表。
+          const low = parseScoreBound(minScore)
+          const high = parseScoreBound(maxScore)
+          if (low !== null && high !== null && low > high) {
+            return res.status(400).json({ error: '最低分不能高于最高分' })
+          }
+          if (low !== null || high !== null) {
+            data = data.filter(item => {
+              const score = item.lastScore
+              if (typeof score !== 'number' || !Number.isFinite(score)) return false
+              return (low === null || score >= low) && (high === null || score <= high)
+            })
+          }
+          // 未评分单独一档：招聘者天天要找"还没评的人"去批量评估，这个比精确分数更常用
+          if (req.query.unscored === '1') {
+            data = data.filter(item => typeof item.lastScore !== 'number' || !Number.isFinite(item.lastScore))
+          }
 
           // 分页是可选能力：带 ?page= 才分页（{ data, page } 多一层页元信息），
           // 不带 page 时保持旧形状（全量 data），老调用方（eval 脚本 / e2e）零改动。
@@ -268,6 +435,71 @@ function routes(ctx) {
           res.json({ ok: true, data, statuses: CANDIDATE_STATUS })
         } catch (err) {
           console.error('获取候选人列表失败', err)
+          res.status(500).json({ error: err.message })
+        }
+      }
+    },
+    {
+      /**
+       * 横向对比：按需取几个人的评分明细（四维分、证据、门槛结论）。
+       *
+       * 为什么不让 /api/candidates 多带几个字段了事：列表每页 10 人，每个人四维证据加起来
+       * 可能几百字，全量带上让列表接口体积翻几倍，而绝大多数时候用户根本不点对比。
+       * 对比是低频重数据操作，单独一个接口按 ids 取，列表保持轻量。
+       *
+       * GET /api/candidates/compare?ids=c1,c2,c3
+       * 响应里 hasDetail=false 表示这人是旧记录——只有总分、没有维度明细（评分功能
+       * 升级前留下的），前端要提示"重评后才能对比"，而不是渲染出四个空格子让人以为坏了。
+       */
+      path: '/api/candidates/compare',
+      handler: async (req, res) => {
+        try {
+          const userId = req.user?.userId || ctx.userId || ''
+          const ids = String(req.query.ids || '')
+            .split(',')
+            .map(id => id.trim())
+            .filter(Boolean)
+          if (!ids.length) return res.status(400).json({ error: '缺少 ids 参数，格式为 ?ids=候选人1,候选人2' })
+          if (ids.length > COMPARE_LIMIT) {
+            return res.status(400).json({ error: `一次最多对比 ${COMPARE_LIMIT} 人`, limit: COMPARE_LIMIT })
+          }
+
+          // 与列表接口同一套可见性：当前用户的 + 鉴权前的无主旧记录。
+          // 这里绝不能按 id 直接 getCandidate 而不传 userId——那是跨用户读取业务数据的口子。
+          const [resumes, records] = await Promise.all([
+            getCandidates(userId),
+            listCandidateRecords({ userId })
+          ])
+          const byId = new Map(records.map(item => [item.candidateId, item]))
+          const resumeById = new Map(resumes.map(item => [item.key, item]))
+
+          const data = []
+          const missing = []
+          for (const id of ids) {
+            const record = byId.get(id)
+            const resume = resumeById.get(id)
+            if (!record && !resume) {
+              missing.push(id) // 别人名下的 id 在这里表现为"不存在"，不泄露任何信息
+              continue
+            }
+            const dimensions = Array.isArray(record?.lastDimensions) ? record.lastDimensions : []
+            data.push({
+              candidateId: id,
+              name: record?.name || String(resume?.fileName || id).replace(/\.[^.]+$/, ''),
+              jobId: record?.jobId || resume?.jobId || '',
+              status: record?.status || '待登记',
+              lastScore: record?.lastScore ?? null,
+              lastVerdict: record?.lastVerdict || '',
+              fileName: resume?.fileName || record?.fileName || '',
+              scoredAt: record?.scoredAt || null,
+              hasDetail: dimensions.length > 0,
+              lastDimensions: dimensions,
+              lastGate: record?.lastGate || null
+            })
+          }
+          res.json({ ok: true, data, missing, limit: COMPARE_LIMIT })
+        } catch (err) {
+          console.error('候选人对比查询失败', err)
           res.status(500).json({ error: err.message })
         }
       }

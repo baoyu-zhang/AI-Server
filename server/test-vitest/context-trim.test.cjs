@@ -6,7 +6,7 @@
  * 只断言无论怎么裁都不能破的契约：入参不变、最近 user 在、tool 成对、不删空。
  * Phase 3 完成后另加 P0 锚点专项测试。
  */
-const { trimMessages, countMessagesToken } = require('../chat-core')
+const { trimMessages, countMessagesToken, LANGUAGE_INSTRUCTION } = require('../chat-core')
 
 function longHistory() {
   const filler = '候选人简历原文，个人资料姓名性别籍贯学历工作经验，精通 HTML5 CSS3。'.repeat(45)
@@ -176,5 +176,17 @@ describe('chat-core.js / Phase 3 四级优先级', () => {
       if (m.role === 'assistant' && Array.isArray(m.toolCalls)) for (const c of m.toolCalls) ids.add(c.id)
     }
     expect(got.trimmedMessages.filter(m => m.role === 'tool' && !ids.has(m.toolCallId))).toEqual([])
+  })
+})
+
+describe('chat-core.js / 语言约束', () => {
+  it('常驻指令要求思考过程和回答都用中文', () => {
+    expect(LANGUAGE_INSTRUCTION).toContain('思考过程')
+    expect(LANGUAGE_INSTRUCTION).toContain('最终回答')
+    expect(LANGUAGE_INSTRUCTION).toContain('用中文')
+  })
+
+  it('术语保留原文，不硬译', () => {
+    expect(LANGUAGE_INSTRUCTION).toContain('保留原文')
   })
 })

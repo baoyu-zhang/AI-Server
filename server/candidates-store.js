@@ -207,14 +207,29 @@ async function updateCandidateStatus(candidateId, status, userId) {
 }
 
 /**
- * 记录最近一次评分结果（评分工具调用成功后写回）
- * 只存结论不存明细：明细在当轮的 tool-result 里，存下来会让 JSON 迅速膨胀，且没有查询场景。
+ * 记录评分结果（评分工具 / 批量评分写回）
+ *
+ * 原来只存 lastScore/lastVerdict，明细留在当轮 tool-result 里。批量榜单和横向对比
+ * 上线后这个决定不够用了：榜单要按四维分数排序，对比要并排看证据，重评要能查旧分。
+ * 现在同时存三样：
+ *   ① lastScore/lastVerdict —— 保持旧字段，列表页和历史调用方零改动；
+ *   ② lastDimensions/lastGate —— 当前一次的明细，榜单与对比直接读，不必翻聊天记录；
+ *   ③ scoreHistory —— 追加式历史（不覆盖），回答"这人之前多少分、什么时候改的"。
+ *
+ * 历史条数封顶：一个人反复重评不该让 candidates.json 无限膨胀；
+ *  Cap 到 20 条足够覆盖一次招聘周期，老记录丢弃只影响极长周期的审计（如实记录）。
+ *
  * @param {string} candidateId
- * @param {{score: number, verdict: string, jobId?: string}} result
+ * @param {{score: number, verdict: string, jobId?: string, rawScore?: number,
+ *          dimensions?: Array, gate?: object, missingEvidence?: string[], source?: string}} result
+ * @param {string} [userId]
  */
-async function recordScore(candidateId, { score, verdict, jobId } = {}, userId) {
+const SCORE_HISTORY_LIMIT = 20
+
+async function recordScore(candidateId, result = {}, userId) {
   const id = String(candidateId || '').trim()
   if (!id) return null
+  const { score, verdict, jobId, rawScore, dimensions, gate, missingEvidence, source } = result
   const all = await loadAll()
   let record = all.find(item =>
     item.candidateId === id && (!userId || !item.userId || item.userId === userId)
@@ -235,17 +250,55 @@ async function recordScore(candidateId, { score, verdict, jobId } = {}, userId) 
   } else if (userId && !record.userId) {
     record.userId = userId // 无主旧记录顺带收养
   }
-  if (typeof score === 'number') record.lastScore = score
-  if (verdict) record.lastVerdict = verdict
+  const now = Date.now()
+
+  // 只在真有分数时写历史：材料缺失等失败分支不该留下一条"0 分"记录污染审计。
+  if (typeof score === 'number') {
+    const detail = Array.isArray(dimensions)
+      ? dimensions.map(d => ({
+          key: d.key,
+          label: d.label,
+          weight: d.weight,
+          level: d.level,
+          // 维度分与 score-resume 的 sumScore 口径一致：weight * level / 2
+          points: Number(d.weight) * Number(d.level) / 2,
+          evidence: d.evidence || '',
+          reason: d.reason || ''
+        }))
+      : []
+    const entry = {
+      at: now,
+      score,
+      rawScore: typeof rawScore === 'number' ? rawScore : score,
+      verdict: verdict || '',
+      jobId: jobId || record.jobId || '',
+      gate: gate && typeof gate === 'object' ? gate : null,
+      dimensions: detail,
+      missingEvidence: Array.isArray(missingEvidence) ? missingEvidence : [],
+      source: source || 'single'
+    }
+    if (!Array.isArray(record.scoreHistory)) record.scoreHistory = []
+    record.scoreHistory.push(entry)
+    if (record.scoreHistory.length > SCORE_HISTORY_LIMIT) {
+      record.scoreHistory = record.scoreHistory.slice(-SCORE_HISTORY_LIMIT)
+    }
+    record.lastScore = score
+    record.lastVerdict = verdict || ''
+    record.lastDimensions = detail
+    record.lastGate = entry.gate
+    record.scoredAt = now
+  } else if (verdict) {
+    record.lastVerdict = verdict
+  }
   if (jobId) record.jobId = jobId
-  record.scoredAt = Date.now()
-  record.updatedAt = Date.now()
+  record.updatedAt = now
   await persist()
   return record
 }
 
 module.exports = {
   CANDIDATE_STATUS,
+  SCORE_HISTORY_LIMIT,
   listCandidates,
   getCandidate,
   upsertCandidate,

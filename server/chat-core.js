@@ -24,6 +24,18 @@ const { SAFETY_INSTRUCTIONS } = require('./prompt-guard') // Prompt 注入防护
 const { createFallbackMiddleware } = require('./model-fallback') // 建流失败时换模型重试一次
 const tenant = require('./tenant') // 租户上下文与自带 Key（BYOK）：客户端按租户 Key 走
 
+// 语言约束：思考过程与最终回答都用中文。
+// 2026-12-02 实录：用户用中文问「1+4=」，deepseek-reasoner 的思考过程却是英文
+// （"Simple calculation: 1+4=5. Could use calculator but trivial..."），前端折叠面板
+// 展开就是一坨英文，对外观感差。system 是每轮常驻的最高优先级约束，
+// 排在安全边界之后、调用方 systemPrompt 之前——避免被自定义 system 覆盖。
+// 诚实边界：reasoning 是模型内部生成，指令能显著改善但不保证 100%，模型偶尔仍会出英文；
+// 已存历史消息里的英文思考不会被追溯翻译，只对新对话生效。
+const LANGUAGE_INSTRUCTION = `【语言要求】
+- 用户用中文提问时，内部思考过程和最终回答都必须用中文，不要出现英文句子。
+- 技术术语、命令、代码、产品名和数字保留原文，不要硬译。
+- 用户用英文提问时才用英文思考和回答。`
+
 // ===== 1. 可调参数：全部支持环境变量覆盖，避免硬编码 =====
 // 单独抽出来的意义：改模型 / 改预算不用碰逻辑代码，出问题也能用环境变量快速回滚。
 // 模型 id 的定义搬到了 models.js（前端下拉、用量统计、这里三处共用一份），
@@ -675,6 +687,7 @@ function prepareChatStream({
   // 安全边界固定排第一：它约束的是"后面所有资料"，必须比资料先被模型读到。
   const instructions = [
     SAFETY_INSTRUCTIONS,
+    LANGUAGE_INSTRUCTION,
     systemPrompt,
     buildMemorySystemPrompt(userId, memoryContext), // 记忆放附件清单前面：身份类信息比"上传了什么"更靠前
     buildAttachmentSystemPrompt(sessionId)
@@ -763,6 +776,7 @@ module.exports = {
   planImageMount, // 导出供单测：正常挂载 / 裁剪兜底 / 干脆没图，三种分支都要覆盖
   buildAttachmentSystemPrompt,
   buildMemorySystemPrompt,
+  LANGUAGE_INSTRUCTION, // 导出供单测：锁住「思考过程用中文」这条常驻约束
   MODEL_REASONING,
   MODEL_FAST,
   MODEL_VISION,
