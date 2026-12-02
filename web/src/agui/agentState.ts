@@ -78,8 +78,11 @@ function applyOp(root: AgentState, op: StateOp): void {
   if (op.op === 'move' || op.op === 'copy') {
     const fromSegments = parsePath(op.from)
     const value = readValue(root, fromSegments)
-    const fromParent = findParent(root, fromSegments)
-    if (fromParent) removeValue(fromParent.parent, fromParent.key)
+    // 只有 move 才删除源位置；copy 保留源值只做写入
+    if (op.op === 'move') {
+      const fromParent = findParent(root, fromSegments)
+      if (fromParent) removeValue(fromParent.parent, fromParent.key)
+    }
     const target = findParent(root, parsePath(op.path))
     if (target) writeValue(target.parent, target.key, value)
     return
