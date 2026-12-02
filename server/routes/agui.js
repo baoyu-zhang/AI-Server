@@ -208,11 +208,21 @@ function registerAguiRoutes(app, deps) {
       textOpen = false
     }
 
-    // 返回 true 表示新开了一段文本流
+    // 返回 true 表示新开了一段文本流，false 表示续上已有 assistant
     const openText = () => {
       closeReasoning()
       if (textOpen) return false
-      // 同一条 assistant 消息已经结束过，就新开一条，避免重复 TEXT_MESSAGE_START
+      // 判断"续上已有 assistant"还是"新开 assistant"：
+      //   续上：同一条 assistant 被 finish-step 中断后模型继续说（模型分多段输出同一段内容），
+      //         此时 currentAssistantId / currentTextMsg 都还在，续上避免被拆成两条独立气泡
+      //   新开：首次输出，或 tool-result/tool-error 后（那两处已经清了 assistantTextStarted / currentAssistantId）
+      if (assistantTextStarted && currentAssistantId && currentTextMsg) {
+        textOpen = true
+        return false
+      }
+      // 新开：确保有 assistant id，发 TEXT_MESSAGE_START，落库一条新 assistant 消息
+      // 注释保留（原始意图）：工具前后各一段时分开是对的，恢复历史时不会串。
+      //          同一工具调用的多段输出合并成一条也是对的，否则用户看到重复气泡。
       if (assistantTextStarted) {
         currentAssistantId = null
         assistantTextStarted = false
@@ -223,8 +233,6 @@ function registerAguiRoutes(app, deps) {
       // 标准三连的第一发：先声明"一条 assistant 消息开始了"，客户端据此建气泡、挂 loading。
       // 显式发 START 的好处是语义自足 —— 客户端不需要靠"收到第一片正文"去反推消息边界。
       send({ type: 'TEXT_MESSAGE_START', messageId: currentAssistantId, role: 'assistant' })
-      // 每段正文独立成一条 assistant 消息：同一轮里工具调用前后各说一段时，
-      // 合并成一条会让恢复出来的历史变成重复文本
       currentTextMsg = { id: currentAssistantId, role: 'assistant', content: '' }
       runMessages.push(currentTextMsg)
       return true
