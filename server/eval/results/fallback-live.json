@@ -1,0 +1,501 @@
+{
+  "tag": "live",
+  "createdAt": "2026-12-02T07:29:02.187Z",
+  "dataset": {
+    "name": "应用行为 Golden Set",
+    "version": "1.0.0",
+    "cases": 32,
+    "purpose": "上下文裁剪降级前后：早期硬事实是否还在"
+  },
+  "metric": "factRetention（裁剪后仍含该用例 id 规则的比例）",
+  "summary": {
+    "total": 32,
+    "baselineHits": 0,
+    "candidateHits": 32,
+    "baselineRate": 0,
+    "candidateRate": 100,
+    "delta": 100
+  },
+  "cases": [
+    {
+      "id": "IMG-01",
+      "group": "图片挂载",
+      "name": "纯文本会话不误判为视觉任务",
+      "budget": 565,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "IMG-02",
+      "group": "图片挂载",
+      "name": "历史消息里的图片计入 imageCount（决定选视觉模型）",
+      "budget": 568,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "IMG-03",
+      "group": "图片挂载",
+      "name": "最后一条 user 无图时不弹'已切换模型'（即使历史有图）",
+      "budget": 572,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "IMG-04",
+      "group": "图片挂载",
+      "name": "最后一条 user 带图时计为 1（本轮真的传了图）",
+      "budget": 569,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "IMG-05",
+      "group": "图片挂载",
+      "name": "消息里已有图 → 原样放行、一张不加、不兜底",
+      "budget": 569,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "IMG-06",
+      "group": "图片挂载",
+      "name": "新会话（消息和会话都无图）→ 什么都不做",
+      "budget": 568,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "IMG-07",
+      "group": "图片挂载",
+      "name": "本轮不想带图 + allowFallback=false → 不把旧图硬塞回来",
+      "budget": 571,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "IMG-08",
+      "group": "图片挂载",
+      "name": "裁剪丢图 + 允许兜底 → 补最近一张并附说明",
+      "budget": 572,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "IMG-09",
+      "group": "图片挂载",
+      "name": "兜底挂的是最近一张（不是第一张）",
+      "budget": 566,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "IMG-10",
+      "group": "图片挂载",
+      "name": "content 为数组时不被 String() 毁掉（曾经的静默 bug）",
+      "budget": 571,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "PLAN-01",
+      "group": "计划状态机",
+      "name": "buildPlan：首步 running、其余 pending、id 递增",
+      "budget": 565,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "PLAN-02",
+      "group": "计划状态机",
+      "name": "buildPlan：模型把 tool 填成 planSteps 自引用 → 挡成空串",
+      "budget": 570,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "PLAN-03",
+      "group": "计划状态机",
+      "name": "advancePlan：同名工具完成 → 当前 step done、下一步转 running",
+      "budget": 567,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "PLAN-04",
+      "group": "计划状态机",
+      "name": "advancePlan：旁支工具（renderChart）不推进主流程",
+      "budget": 566,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "PLAN-05",
+      "group": "计划状态机",
+      "name": "advancePlan：失败则当前 step failed 且不启动下一步",
+      "budget": 566,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "PLAN-06",
+      "group": "计划状态机",
+      "name": "settlePlan：无工具但有正文的步骤 → done（不误判 skipped）",
+      "budget": 570,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "PLAN-07",
+      "group": "计划状态机",
+      "name": "settlePlan：声明了工具却没执行 → skipped",
+      "budget": 564,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "PLAN-08",
+      "group": "计划状态机",
+      "name": "settlePlan：全部已终态 → 返回 null（不下发无意义的 STATE_DELTA）",
+      "budget": 569,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "PLAN-09",
+      "group": "计划状态机",
+      "name": "settlePlan：无工具且无正文 → skipped",
+      "budget": 564,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "MEM-01",
+      "group": "记忆衰减",
+      "name": "最近用过的记忆强加权（×1.5）",
+      "budget": 566,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "MEM-02",
+      "group": "记忆衰减",
+      "name": "用过但有点久 → 不加权（×1.0）",
+      "budget": 565,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "MEM-03",
+      "group": "记忆衰减",
+      "name": "很久没用 → 轻度降权（×0.6）",
+      "budget": 567,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "MEM-04",
+      "group": "记忆衰减",
+      "name": "几乎没再用 → 显著降权（×0.3），但不删除",
+      "budget": 571,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "MEM-05",
+      "group": "记忆衰减",
+      "name": "从未被使用过 → 回落到创建时间判定",
+      "budget": 566,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "MEM-06",
+      "group": "记忆衰减",
+      "name": "衰减只影响排序，不是删除依据（系数不为 0）",
+      "budget": 569,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "MEM-07",
+      "group": "记忆分层",
+      "name": "identity 类是核心记忆（无条件注入）",
+      "budget": 563,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "MEM-08",
+      "group": "记忆分层",
+      "name": "constraint 类是核心记忆（硬约束不能靠检索捞）",
+      "budget": 568,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "MEM-09",
+      "group": "记忆分层",
+      "name": "高重要性（≥80）也算核心记忆",
+      "budget": 565,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "MEM-10",
+      "group": "记忆分层",
+      "name": "普通 fact 且重要性不高 → 不算核心，靠检索召回",
+      "budget": 571,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "MEM-11",
+      "group": "记忆分层",
+      "name": "preference 默认不算核心（可以靠相关性检索）",
+      "budget": 565,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "MEM-12",
+      "group": "记忆分层",
+      "name": "综合分 = 重要性 × 衰减",
+      "budget": 564,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    },
+    {
+      "id": "MEM-13",
+      "group": "记忆分层",
+      "name": "重要性默认 50（老数据没打过分）",
+      "budget": 563,
+      "baselineRetained": false,
+      "candidateRetained": true,
+      "baselineDropped": 4,
+      "candidateDropped": 2,
+      "droppedByTier": {
+        "p3": 0,
+        "p2": 2,
+        "p1": 0
+      }
+    }
+  ]
+}
