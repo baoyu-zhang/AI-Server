@@ -75,9 +75,13 @@ async function autoExtractFromRun(userId, messages) {
   const { userText, assistantText } = pickTurnText(messages)
   if (userText.length < MIN_INPUT_LEN) return { extracted: 0, saved: 0, skipped: true }
 
+  // 关键区分：【用户说】是唯一可抽取的事实来源；【助手答】仅供理解指代，不可抽事实。
+  // 为什么：助手可能幻觉出"宝玉1简历""fe-001"这类听起来合理但纯属编造的内容，
+  // 一旦被 extractFacts 当成"用户明确说过"写进记忆库，就会在下一轮注入里被模型当真——
+  // 形成幻觉扩散链（详见 memory-auto.js 注释）。
   const material = assistantText
-    ? `【用户说】${userText}\n【助手答】${assistantText.slice(0, 800)}`
-    : userText
+    ? `【用户明确说的（唯一可抽取的事实来源）】\n${userText}\n\n【助手回答（仅供理解指代，不可抽取为事实）】\n${assistantText.slice(0, 800)}`
+    : `【用户明确说的（唯一可抽取的事实来源）】\n${userText}`
 
   try {
     const result = await extractFacts(material)
