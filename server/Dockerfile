@@ -32,7 +32,8 @@ COPY . .
 # 本地 compose 若需要非 root，可在 compose 里用 user: 覆盖。
 
 EXPOSE 3000
+# 与根 Dockerfile 共用同一份条件化健康检查（本镜像 context = server/，脚本落在 /app/）
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+  CMD node docker-healthcheck.cjs
 
 CMD ["node", "index.js"]

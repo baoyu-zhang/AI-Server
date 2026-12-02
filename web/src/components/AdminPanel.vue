@@ -54,6 +54,28 @@ const usageByModel = ref<{ model: string; runs: number; inputTokens: number; out
 const audits = ref<AdminAuditRow[]>([])
 const loading = ref(false)
 
+/** 裁剪降级 A/B 评测：点击即跑，纯离线毫秒级；口径是定向事故形态，不是泛化准确率 */
+interface FallbackEvalReport {
+  summary: { total: number; baselineRate: number; candidateRate: number; delta: number }
+  metric: string
+  dataset: { name: string; version: string; cases: number }
+}
+const fallbackLoading = ref(false)
+const fallbackReport = ref<FallbackEvalReport | null>(null)
+
+async function runFallbackEval() {
+  fallbackLoading.value = true
+  try {
+    const data = await request<{ ok: boolean; report: FallbackEvalReport }>('/api/admin/eval/fallback')
+    fallbackReport.value = data.report
+    await MessagePlugin.success(`评测完成：${data.report.summary.total} 条用例`)
+  } catch (err) {
+    await MessagePlugin.error((err as Error).message)
+  } finally {
+    fallbackLoading.value = false
+  }
+}
+
 /*
  * 全局审计分页：走服务端 ?page= 模式（COUNT + LIMIT/OFFSET），前端不自算 total。
  * 每页 10 条——这张表 max-height 260px，10 行刚好看满不出现内部滚动条。
@@ -282,7 +304,18 @@ defineExpose({ load })
     <t-table :data="usageByModel" :columns="usageColumns" row-key="model" size="small" :bordered="false"
       :scroll="{ x: 480 }" />
 
-    <!-- 块三：全局审计（服务端分页，含全部用户） -->
+    <!-- 块三：上下文裁剪降级评测（Phase 3）。口径写在界面上，避免被当成泛化准确率 -->
+    <h4 class="admin-panel__title">裁剪降级评测</h4>
+    <p class="admin-panel__scope">32 条行为 Golden Set · 定向事故形态（早期事实 + 低分 RAG），非泛化准确率</p>
+    <t-button size="small" :loading="fallbackLoading" @click="runFallbackEval">运行 A/B 评测</t-button>
+    <div v-if="fallbackReport" class="admin-panel__eval">
+      <div>旧一级 shift：<b>{{ fallbackReport.summary.baselineRate }}%</b></div>
+      <div>新四级优先级：<b>{{ fallbackReport.summary.candidateRate }}%</b></div>
+      <div>提升：{{ fallbackReport.summary.delta >= 0 ? '+' : '' }}{{ fallbackReport.summary.delta }} 个百分点</div>
+      <div class="admin-panel__eval-metric">指标：{{ fallbackReport.metric }}</div>
+    </div>
+
+    <!-- 块四：全局审计（服务端分页，含全部用户） -->
     <div class="admin-panel__head">
       <h4 class="admin-panel__title">全局审计（共 {{ auditTotal }} 条）</h4>
       <!-- 分页条：只有一页时整条不渲染，免得占位置又没东西点 -->
@@ -319,6 +352,17 @@ defineExpose({ load })
 .admin-panel__scope {
   margin: 0 0 var(--td-comp-margin-s);
   font-size: 12px;
+  color: var(--td-text-color-secondary);
+}
+.admin-panel__eval {
+  margin: var(--td-comp-margin-s) 0;
+  padding: var(--td-comp-paddingTB-s) var(--td-comp-paddingLR-m);
+  background: var(--td-bg-color-secondarycontainer);
+  border-radius: var(--td-radius-medium);
+  font-size: 12px;
+  line-height: 1.9;
+}
+.admin-panel__eval-metric {
   color: var(--td-text-color-secondary);
 }
 .admin-panel__ops {

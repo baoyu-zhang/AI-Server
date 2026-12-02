@@ -107,37 +107,190 @@ function countMessagesToken(messages) {
   return totalToken
 }
 
+// ===== 3. 上下文裁剪：四级优先级（Phase 3，2026-12-02）=====
+//
+// 旧实现是一级 shift：从头一条条删。它保住了"对话链完整"，但会连带删掉
+// 会话开头的硬事实（1+1 那次计算、用户明确说过的约束）——模型不是撒谎，
+// 是真的没看见。2026-11-30 的实录是：第 1 轮算过 1+1，第 4 轮模型坚称没算过。
+//
+// 现在按"删了损失多大"分四级，超限依次删：
+//   P0 核心锚点  —— 永不删：最近 3 轮 user + 最后一条 assistant + planSteps 当前步骤
+//                  （含它配对的 assistant）。这些是"删了就答错"的事实。
+//   P3 可选 system 背景 —— 先删。system 常驻约束走 instructions 注入（见
+//                  buildAttachmentSystemPrompt / buildMemorySystemPrompt），
+//                  留在 messages 里的 system 多为可再生的背景说明。
+//   P2 低分 RAG 结果  —— 次删。工具文本里带「相关度：0.xxx」（agui-tools.js 写的），
+//                  分数越低越先走。检索结果是可重新查的，不是用户说过的话。
+//   P1 最老历史     —— 最后才动，仍然从最老开始，保住因果链。
+//
+// 两条不能破的硬约束：
+//   ① 至少保留 10 条：宁可超预算也不把对话删空（老版本的兜底，继续有效）；
+//   ② tool 结果必须有配对的 assistant：删 assistant 时连带删它的 tool 结果，
+//      反过来只删 tool 结果是安全的（工具失败时长这样）。悬空 tool 会让
+//      provider 直接 400（tool message without preceding tool_calls）。
+//
+// 为什么从消息本身识别，而不给调用方加第三个参数：
+//   planSteps 状态在 AG-UI 的 state.plan 里、rerank 分在工具结果文本里，
+//   都要往调用链传一层。保持 trimMessages(messages, limit) 签名不变，
+//   Phase 3 就只改这一个文件，出事可以整文件 git revert。
+
+/** 最近几轮 user 视为硬锚点：3 轮足够覆盖"刚才说过什么"，再多会挤掉裁剪空间 */
+const P0_RECENT_USER_ROUNDS = 3
+
+/** 从一条消息里取出它声明的 toolCallId 集合（兼容老 toolCalls 与新 content parts 两种格式） */
+function collectToolCallIds(message) {
+  const ids = new Set()
+  for (const c of message?.toolCalls || []) {
+    const id = c?.id || c?.toolCallId
+    if (id) ids.add(id)
+  }
+  for (const part of (Array.isArray(message?.content) ? message.content : [])) {
+    if (part?.type === 'tool-call') {
+      const id = part.toolCallId || part.id
+      if (id) ids.add(id)
+    }
+  }
+  return ids
+}
+
+/** 这条 tool 结果是不是 planSteps 工具产生的（当前执行步骤的锚点） */
+function isPlanStepResult(list, index) {
+  const msg = list[index]
+  if (msg?.role !== 'tool') return false
+  const callIds = collectToolCallIds(msg)
+  if (!callIds.size) return false
+  for (let j = index - 1; j >= 0; j--) {
+    if (list[j].role !== 'assistant') continue
+    for (const c of list[j].toolCalls || []) {
+      const name = c?.name || c?.function?.name || ''
+      if (callIds.has(c?.id || c?.toolCallId) && /plansteps/i.test(String(name))) return true
+    }
+    for (const part of (Array.isArray(list[j].content) ? list[j].content : [])) {
+      if (part?.type === 'tool-call' && callIds.has(part.toolCallId || part.id) && /plansteps/i.test(String(part.toolName || ''))) return true
+    }
+  }
+  return false
+}
+
 /**
- * 消息 token 裁剪：超限时从最早的消息开始丢弃。
- *
- * 为什么从最早的删、不从中间删：对话是因果链，删中间会留下"它指的是什么"的悬空指代；
- * 删最早的损失只是"忘了开头"，链是完整的。
+ * 取 RAG 结果的最低相关度；不是 RAG 结果返回 null。
+ * agui-tools.js 的工具文本固定格式：`【片段N】相关度：0.123\n来源：...`
+ * 只在 tool 消息里认这个格式——user 引用的话不算，避免误伤用户原话。
+ */
+function ragScoreOf(message) {
+  if (message?.role !== 'tool') return null
+  const text = modelMessageText(message)
+  if (!text.includes('【片段') || !text.includes('相关度')) return null
+  const scores = [...text.matchAll(/相关度：\s*(\d+(?:\.\d+)?)/g)].map(m => Number(m[1]))
+  return scores.length ? Math.min(...scores) : null
+}
+
+/** 删 assistant 时，它后面同一轮里配对的 tool 结果必须一起走 */
+function pairedToolResultIndices(list, index) {
+  if (list[index]?.role !== 'assistant') return []
+  const callIds = collectToolCallIds(list[index])
+  if (!callIds.size) return []
+  const out = []
+  for (let j = index + 1; j < list.length; j++) {
+    if (list[j].role === 'tool' && callIds.has(list[j].toolCallId)) out.push(j)
+    if (list[j].role === 'user') break // 下一轮开始，工具结果不会跨轮配对
+  }
+  return out
+}
+
+/** 当前这批消息里永不删除的索引（每轮重算，避免 splice 后索引漂移） */
+function p0Indices(list) {
+  const keep = new Set()
+  let rounds = 0
+  for (let i = list.length - 1; i >= 0 && rounds < P0_RECENT_USER_ROUNDS; i--) {
+    if (list[i]?.role === 'user') { keep.add(i); rounds++ }
+  }
+  // 最后一条 assistant 是"模型刚说过的话"，删了会让它否认上一轮结论
+  const lastAssistant = list.findLastIndex(m => m?.role === 'assistant')
+  if (lastAssistant >= 0) keep.add(lastAssistant)
+  // planSteps 当前步骤 + 它配对的 assistant
+  for (let i = 0; i < list.length; i++) {
+    if (!isPlanStepResult(list, i)) continue
+    keep.add(i)
+    for (let j = i - 1; j >= 0; j--) {
+      if (list[j].role !== 'assistant') continue
+      if (collectToolCallIds(list[j]).has(list[i].toolCallId)) keep.add(j)
+      break
+    }
+  }
+  return keep
+}
+
+/**
+ * 消息 token 裁剪：按 P0 → P3 → P2 → P1 的优先级丢弃。
  *
  * @param {Array} messages - 原始消息（不会被修改）
  * @param {number} maxTokenLimit - 目标 token 上限
- * @returns {{trimmedMessages: Array, isTrimmed: boolean, droppedCount: number}}
+ * @returns {{trimmedMessages: Array, isTrimmed: boolean, droppedCount: number, droppedByTier: {p3:number,p2:number,p1:number}}}
  */
 function trimMessages(messages, maxTokenLimit = MAX_CONTEXT_TOKENS) {
   // structuredClone 是"不修改入参"的承诺：/agui 里 aguiMessages 后面还要用来下发
   // MESSAGES_SNAPSHOT，被裁剪的话前端拿到的历史就是残缺的。
   const msgList = structuredClone(messages)
-  let isTrimmed = false // 是否发生过裁剪
-  // 两个条件缺一不可：
-  //   只有 token 条件 → 最后 10 条本身超长时会一直 shift 到空数组，模型收到 messages: [] 直接 400；
-  //   length > 10 是"宁可超上下文，也不能把对话删空"的兜底。
+  const droppedByTier = { p3: 0, p2: 0, p1: 0 }
+  let isTrimmed = false
+
+  // 只靠 token 条件会一直删到空数组 → 模型收到 messages: [] 直接 400。
+  // length > 10 是"宁可超上下文，也不能把对话删空"的兜底，和老版本一致。
   while (countMessagesToken(msgList) > maxTokenLimit && msgList.length > 10) {
-    msgList.shift()
+    const keep = p0Indices(msgList)
+    const lastSystem = msgList.findLastIndex(m => m?.role === 'system')
+    let victims = []
+    let tier = ''
+
+    // P3：最老的可选 system 背景（保留最后一条 system 当硬约束）
+    for (let i = 0; i < msgList.length && !victims.length; i++) {
+      if (msgList[i]?.role === 'system' && i !== lastSystem && !keep.has(i)) {
+        victims = [i]; tier = 'p3'
+      }
+    }
+    // P2：相关度最低的 RAG 工具结果
+    if (!victims.length) {
+      let lowestScore = Infinity
+      let lowestIndex = -1
+      for (let i = 0; i < msgList.length; i++) {
+        if (keep.has(i)) continue
+        const score = ragScoreOf(msgList[i])
+        if (score !== null && score < lowestScore) { lowestScore = score; lowestIndex = i }
+      }
+      if (lowestIndex >= 0) { victims = [lowestIndex]; tier = 'p2' }
+    }
+    // P1：最老的可删消息（assistant 要连带删它的 tool 结果）
+    if (!victims.length) {
+      for (let i = 0; i < msgList.length; i++) {
+        if (keep.has(i)) continue
+        victims = [i, ...pairedToolResultIndices(msgList, i)]
+        tier = 'p1'
+        break
+      }
+    }
+    // 只剩 P0 锚点：宁可超预算，也不破坏硬事实
+    if (!victims.length) break
+
+    // 必须倒序 splice：一组 victim 常是「assistant + 它的 tool 结果」，
+    // 正序删会让后面的索引前移，把下一条无辜消息删掉。
+    const unique = [...new Set(victims)].sort((a, b) => b - a)
+    for (const i of unique) msgList.splice(i, 1)
+    droppedByTier[tier] += unique.length
     isTrimmed = true
-    // shift 可能刚好删掉"带 tool-call 的 assistant"，只留下孤立的 tool 结果；
-    // 模型接口会拒绝悬空结果（400 tool message without preceding tool_calls），
-    // 所以把开头的 tool 消息一并清掉。这行是踩过坑才写得出来的。
-    while (msgList.length && msgList[0]?.role === 'tool') msgList.shift()
   }
+
+  // 收尾：开头若有孤立 tool 结果（它的 assistant 在更早被裁掉了），一并清掉。
+  // 老版本在循环里做这件事，现在成对删除已经覆盖大多数情况，这里兜底。
+  while (msgList.length && msgList[0]?.role === 'tool') msgList.shift()
+
   return {
     trimmedMessages: msgList,
     isTrimmed,
-    // 口径是"长度差"而不是 shift 次数：内层循环一次可能删掉多条
-    droppedCount: messages.length - msgList.length
+    // 口径是"长度差"而不是删除次数：一次可能删掉一整组配对
+    droppedCount: messages.length - msgList.length,
+    // 给 eval / 管理台看：证明它真的按 P3→P2→P1 顺序删，不是又变回 shift
+    droppedByTier
   }
 }
 

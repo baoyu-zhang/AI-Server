@@ -10,6 +10,7 @@
 const { parsePageQuery, pageMeta } = require('../pagination')
 const { getRunObservability } = require('../usage-store')
 const { getRerankStatus, describeEmbeddingMode } = require('../rag-vector')
+const { runEval: runFallbackEval, save: saveFallbackEval } = require('../eval/fallback_eval')
 
 function registerAdminRoutes(app, deps) {
   const { requireAuth, requireAdmin, db, setUserQuota, recordAudit } = deps
@@ -125,6 +126,28 @@ function registerAdminRoutes(app, deps) {
       })
     } catch (err) {
       console.error('读取观测指标失败', err)
+      res.status(500).json({ error: err.message })
+    }
+  })
+
+  // 上下文裁剪降级的 A/B 评测（Phase 3）：管理台点一下就跑，结果留档到 eval/results/。
+  // 口径必须如实：这是「早期硬事实 + 低分 RAG 填充」的定向事故形态评测，
+  // 不是泛化准确率，也不是模型降级（换模型）的评测。
+  // 只接受网页 session：admin 的 API Key 不该能触发计算密集的评测端点。
+  app.get('/api/admin/eval/fallback', requireAuth, requireAdmin, (req, res) => {
+    if (req.user.authType !== 'session') return res.status(403).json({ error: '管理操作请用网页登录后进行' })
+    try {
+      // tag 会拼进文件名，白名单收紧到字母数字/下划线/短横线，防路径穿越
+      const tag = String(req.query.tag || 'live').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) || 'live'
+      const report = runFallbackEval(tag)
+      const file = saveFallbackEval(report, tag)
+      recordAudit({
+        userId: req.user.userId, actor: req.user.username, action: 'admin.eval_fallback',
+        target: tag, detail: { baselineRate: report.summary.baselineRate, candidateRate: report.summary.candidateRate }
+      })
+      res.json({ ok: true, report, file })
+    } catch (err) {
+      console.error('裁剪降级评测失败', err)
       res.status(500).json({ error: err.message })
     }
   })

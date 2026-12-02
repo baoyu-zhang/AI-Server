@@ -733,6 +733,7 @@ module.exports = {
   getBm25Stats, // 倒排体检：文档数 / 词表大小 / 平均长度
   getRerankStatus, // 重排开关与 pipeline 就绪状态（给 admin stats 看）
   tokenize, // 导出给单元测试验证分词行为
+  bm25Search, // 导出给单元测试验证打分/过滤/可见性语义（不触发 embedding 加载）
   getAllItems,
   getDocuments,
   getDocumentContext, // 引用定位：取片段前后邻域

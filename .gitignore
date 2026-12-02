@@ -31,6 +31,9 @@ server/eval/results/latest.json
 server/__pycache__/
 server/eval/results/behavior-mem-check*.json
 
+# vitest 覆盖率产物（npm run test:coverage 生成，报告可随时重跑）
+server/coverage/
+
 # 记忆索引的运行时状态（代码在启动时自行创建）
 server/memory-index/index.json
 

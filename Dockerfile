@@ -58,7 +58,9 @@ COPY --from=web /web/dist /web/dist
 # 不声明 VOLUME：Railway 的卷由控制台挂载，Docker 的匿名卷反而会挡住它。
 
 EXPOSE 3000
+# 不查裸 HTTP 200：SIGTERM 收尾期 /api/health 会返 503，且 200 证明不了 embedding
+# worker 与（pg 形态下）连接池就绪。脚本按 DEPLOY_MODE 条件化，sqlite 第一天不会挂。
 HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:'+ (process.env.PORT||3000) +'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+  CMD node docker-healthcheck.cjs
 
 CMD ["node", "index.js"]
