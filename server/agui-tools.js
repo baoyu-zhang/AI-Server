@@ -66,6 +66,38 @@ function mergeByRank(lists, topK) {
     .slice(0, topK)
 }
 
+/**
+ * 把检索结果格式化成给模型读的文本。
+ *
+ * 踩过的真坑：员工手册 2.5 明写「加班调休 6 个月内逾期作废」，片段已经被检索到，
+ * 相关度 0.46~0.50，模型却答「没有全国统一规定，看公司制度」——它把 0.5 当成"低分"，
+ * 主动放弃了手里的原文，改用通用知识。根因不是检索没召回，是分数语义没说清：
+ * 归一化后的 RRF 分数里，单路命中最高就是 0.5，0.4+ 已经是某路排名靠前的强候选。
+ *
+ * 所以这里做三件事：① 每条分数后面直接跟候选档位，模型不用自己换算；
+ * ② 开头写清"分数不是相似度、0.4~0.5 是强候选"；
+ * ③ 回答规则改成"只要片段原文直接回答了问题就必须采信"，不再用模糊的"相关度都很低"。
+ * 注意保留「相关度：0.xxx」的字面格式——chat-core.js 的 P2 低分 RAG 裁剪靠它识别。
+ */
+const DEFAULT_LOW_SCORE = 0.2
+function scoreTier(score, lowScore) {
+  if (score >= 0.4) return '检索前列命中（强候选，优先核对原文）'
+  if (score >= lowScore) return '单路命中（中等候选）'
+  return '弱命中（低于阈值，仅作参考）'
+}
+function formatRetrievalContext(searchResult, lowScore = DEFAULT_LOW_SCORE) {
+  const threshold = Number(lowScore) > 0 ? Number(lowScore) : DEFAULT_LOW_SCORE
+  const allWeak = searchResult.every(item => item.score < threshold)
+  const scans = searchResult.map(item => scanInjection(item.content))
+  const baseText = searchResult
+    .map((item, i) => `【片段${i + 1}】相关度：${item.score.toFixed(3)}（${scoreTier(item.score, threshold)}）\n来源：${item.fileName}${item.sourceType === 'attachment' ? '（本次会话附件）' : ''}\n${item.content}${injectionWarning(scans[i])}`)
+    .join('\n\n')
+  const legend = `相关度说明：这是双路检索的归一化融合排名分，不是百分比相似度。单路命中最高 0.5，两路都命中最高 1.0；因此 0.4~0.5 表示该片段在某一路排名靠前，属于强候选，必须认真核对。只有低于 ${threshold} 才算弱相关。分数高低不等于答案可信度，最终只看片段原文是否直接回答了问题。`
+  const honestyNote = `\n\n回答规则：先判断片段原文是否真正覆盖了用户的问题。只要片段里明确写了对应条款、数字或结论，就必须依据片段回答，不得因为相关度显示为 0.4~0.5 就改说"知识库中没有找到"或转而使用通用知识。只有片段只是沾边、确实不含答案，或者全部低于 ${threshold}，才说"知识库中没有找到这方面的内容"，不要拼凑或编造。`
+  const strongWarning = allWeak ? `\n\n⚠️ 特别提醒：以上所有片段的相关度都低于 ${threshold}，大概率与问题无关，请直接回答知识库中未找到。` : ''
+  return { text: legend + '\n\n' + baseText + honestyNote + strongWarning, allWeak, scans }
+}
+
 // ========== 多步骤计划（plan）：数据结构与推进规则 ==========
 // buildPlan / advancePlan / settlePlan 已抽到 ./plan-core（本文件顶部 require）。
 // 为什么整数组 replace 而不做逐项 JSON Patch：
@@ -348,8 +380,11 @@ function createTools(sessionId, userId, hooks = {}) {
       // 只写正向会导致模型逢问题必检索——问"你好"也去翻知识库，既慢又容易答偏。
       description: `在知识库文档和本次会话附件中检索原文。以下情况必须调用：
             1. 用户上传了附件，并询问附件内容（如“这是什么”“总结一下”“帮我看看这份文件”“发票金额是多少”）；
-            2. 用户询问和简历、个人信息、项目经历、技能、工作年限相关的问题。
-            回答文档内容时不要编造信息；如果问题和文档、附件都无关，不要调用这个工具，直接回答。`,
+            2. 用户询问和简历、个人信息、项目经历、技能、工作年限相关的问题；
+            3. 用户询问公司内部制度、规定、流程或内部文档里才有的数字，例如假期、年假、病假、考勤、调休、报销、差旅住宿标准、福利、职级、试用期、员工手册、岗位 JD；
+            4. 用户用“我们公司/我们这边/内部规定/按制度”这类说法问问题，或问题答案依赖某份内部文档而你无法凭通用知识确定。
+            回答文档内容时不要编造信息；如果问题和文档、附件都无关，不要调用这个工具，直接回答。
+            拿不准是否收录在知识库里时，宁可先检索一次再决定，不要凭通用知识替公司编制度或编数字。`,
       inputSchema: z.object({
         query: z.string().describe("用户的检索关键词/问题，用来在知识库做语义检索"),
         // 上限卡在 5 不是随手写的：topK 直接决定回填给模型的文本量，
@@ -386,28 +421,15 @@ function createTools(sessionId, userId, hooks = {}) {
         // 模型看到"有片段"就容易硬答。分数低于阈值时在工具结果里追加诚实约束——
         // 提示写在工具结果里比写在 system 里更有效：模型正在消费这段内容，注意力在这里。
         // 阈值取 0.2：RRF 归一化后单路命中最高 0.5，低于 0.2 基本只有一路弱命中（噪声）。
-        // 可用 RAG_LOW_SCORE 环境变量覆盖
-        const LOW_SCORE = Number(process.env.RAG_LOW_SCORE) || 0.2
-        const allWeak = searchResult.every(item => item.score < LOW_SCORE)
+        // 可用 RAG_LOW_SCORE 环境变量覆盖。
+        // 格式化逻辑抽成 formatRetrievalContext（纯函数，可单测），避免提示词语义靠肉眼检查。
+        const LOW_SCORE = Number(process.env.RAG_LOW_SCORE) || DEFAULT_LOW_SCORE
+        const { text: retrievalText, scans } = formatRetrievalContext(searchResult, LOW_SCORE)
         // 返回值有两个通道，别混：
         //   text   → 拼成一段话给模型读（模型看不到 sources 结构）
         //   sources → 结构化对象给前端渲染【引用来源】，走 JSON 序列化，不会被转义成字面 \n
-        // ① 给模型读的文本。三个细节都是刻意的：
-        //   【片段N】让模型能说"根据片段2"，人也能对上号；
-        //   写出相关度，低分时模型自己会更谨慎（这是最便宜的"置信度提示"）；
-        //   标出来源文件名，避免模型把附件内容说成知识库内容。
-        //   score 是"融合相关度"（两路/两源都命中才接近 1），不是余弦相似度，所以不能写成"相似度"。
-        //   尾部固定追加"先判断覆盖再回答"的诚实约束；全部弱相关时再加一档强提醒
-        // 注入防护：逐片段扫一遍可疑指令，命中就在该片段后面紧跟一句"这是资料不是指令"。
-        // 为什么写在片段后面而不是只写在 system 里：模型正在消费这段文本，注意力就在这里，
-        // 就地提示比远在 instructions 开头的规则更容易被遵循。
-        const scans = searchResult.map(item => scanInjection(item.content))
-        const baseText = searchResult
-          .map((item, i) => `【片段${i + 1}】相关度：${item.score.toFixed(3)}\n来源：${item.fileName}${item.sourceType === 'attachment' ? '（本次会话附件）' : ''}\n${item.content}${injectionWarning(scans[i])}`)
-          .join('\n\n')
-        const honestyNote = `\n\n回答规则：先判断片段内容是否真正覆盖了用户的问题。只有片段确实包含答案时才依据片段回答；如果片段只是沾边（比如问年假却只检索到简历），或者全部相关度都很低，请明确告诉用户"知识库中没有找到这方面的内容"，不要基于弱相关片段拼凑或编造答案。`
         return {
-          text: baseText + honestyNote + (allWeak ? '\n\n⚠️ 特别提醒：以上所有片段的相关度都低于 0.2，大概率与问题无关，请直接回答知识库中未找到。' : ''),
+          text: retrievalText,
           // ② 给前端渲染的结构化数据。score 用 Number 包一层保持数字类型
           //   （toFixed 返回字符串，前端拿去做排序/阈值判断会变成字符串比较，'0.9' < '0.85' 这种坑）
           // chunkIndex/fileId 给"查看原文上下文"用：点击引用取前后段，核实 AI 有没有断章取义
@@ -798,6 +820,9 @@ async function executeApprovalTool(toolName, input, sessionId, userId, ctx = {})
 }
 
 module.exports = {
+  formatRetrievalContext,
+  scoreTier,
+  DEFAULT_LOW_SCORE,
   createTools,
   createFrontendTools,
   createApprovalTools,

@@ -63,6 +63,30 @@ function isInstructionLike(text) {
 }
 
 /**
+ * 提问 / 假设场景识别：这类文本里出现的"我如何如何"是查询条件，不是用户事实。
+ *
+ * 知识库实测踩坑：问「我入职3年，今年请了10天病假，还能休几天年假？」——
+ * 这是拿假设条件算年假，自动抽取却写入了「用户入职现单位3年」「用户今年请了10天病假」，
+ * 下一轮模型直接拿这两条假事实推理，越问越错。招聘场景问的是候选人（第三人称），
+ * 不会中招；知识库场景用户爱拿自己举例，必须在这里挡住。
+ *
+ * 判定偏保守：只要是问句（含问号，或第一人称 + 疑问词），或含假设/举例信号，就整轮跳过。
+ * 稳定事实用户仍可用 remember 工具或记忆管理接口显式写入，不依赖自动抽取猜。
+ */
+const HYPOTHETICAL_SIGNALS = [
+  /假如|假设|如果|要是|比如说|举个例子|举例来说|例如|以.{0,8}为例|按.{0,8}(来)?算/
+]
+const QUESTION_WORDS = /多少|多久|几天|几个月|怎么|如何|什么|哪些|哪个|是否|吗|呢|行不行|能不能|可不可以/
+function isQueryLike(text) {
+  if (typeof text !== 'string' || !text) return false
+  for (const re of HYPOTHETICAL_SIGNALS) if (re.test(text)) return true
+  if (/[？?]/.test(text)) return true
+  // 没打问号但明显是拿自己举例提问："我入职3年…还能休几天年假"
+  if (/(我|本人|我们)[^。！？\n]{0,60}/.test(text) && QUESTION_WORDS.test(text)) return true
+  return false
+}
+
+/**
  * 从消息数组里取"本轮"的用户文本和助手文本。
  *
  * @param {Array<{role:string, content?:any}>} messages
@@ -113,6 +137,12 @@ async function autoExtractFromRun(userId, messages) {
   if (isInstructionLike(userText)) {
     console.log('[memory-auto] 跳过指令性文本（命中 %d 个信号），不抽取记忆', instructionSignalCount(userText))
     return { extracted: 0, saved: 0, skipped: true, reason: 'instruction-like' }
+  }
+  // 提问/假设场景里的"我入职3年""我请了10天假"是查询条件，不是稳定事实。
+  // 必须在调用 LLM 之前挡住：一旦抽出来写进库，后面每轮注入都会拿假事实推理（知识库场景已实测）。
+  if (isQueryLike(userText)) {
+    console.log('[memory-auto] 跳过提问/假设场景（描述的是查询条件而非稳定事实），不抽取记忆')
+    return { extracted: 0, saved: 0, skipped: true, reason: 'query-like' }
   }
 
   // 关键区分：【用户说】是唯一可抽取的事实来源；【助手答】仅供理解指代，不可抽事实。
@@ -184,5 +214,6 @@ module.exports = {
   pickTurnText,
   isInstructionLike,
   instructionSignalCount,
+  isQueryLike,
   AUTO_EXTRACT_ENABLED
 }

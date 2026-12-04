@@ -4,7 +4,7 @@
  * P0 记忆止血回归：结构化任务 Prompt 不能被当成「用户事实」抽进记忆库。
  */
 const assert = require('node:assert/strict')
-const { isInstructionLike, instructionSignalCount, pickTurnText } = require('./memory-auto')
+const { isInstructionLike, instructionSignalCount, pickTurnText, isQueryLike } = require('./memory-auto')
 
 let pass = 0
 function check(name, fn) {
@@ -43,6 +43,22 @@ check('pickTurnText 仍能取到最后一条 user 文本', () => {
   ])
   assert.equal(got.userText, pilotPrompt)
   assert.equal(got.assistantText, '你好，请问需要什么')
+})
+
+// 知识库场景：拿假设条件提问，不能写成用户事实
+check('假设问句被识别为查询条件', () => {
+  assert.equal(isQueryLike('我入职3年，今年请了10天病假，还能休几天年假？'), true)
+  assert.equal(isQueryLike('我加班调休后一直没休，多久会过期？'), true)
+  assert.equal(isQueryLike('我是总监级，出差住宿标准是多少？'), true)
+  assert.equal(isQueryLike('假设我入职2年，年假应该怎么算'), true)
+  assert.equal(isQueryLike('例如我请了10天病假，还能休几天年假'), true)
+})
+
+check('真实陈述不会被误判为提问', () => {
+  assert.equal(isQueryLike('我叫小明，做 HR 的'), false)
+  assert.equal(isQueryLike('我以后回答都简短一点，不要超过 40 字'), false)
+  assert.equal(isQueryLike('我们这个岗位硬性要求 5 年以上 Java'), false)
+  assert.equal(isQueryLike('我在星河人才做招聘，负责 Java 岗位初筛'), false)
 })
 
 console.log(`\n${pass}/${pass} 通过`)
