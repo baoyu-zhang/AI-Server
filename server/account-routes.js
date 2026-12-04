@@ -542,4 +542,95 @@ accountRouter.patch('/admin/users/:id/role', (req, res) => {
   }
 })
 
+// ---------------------------------------------------------------------------
+// 8) 管理员：代建账号 / 重置他人密码 / 彻底删号（生产运维闭环）
+// ---------------------------------------------------------------------------
+// 这三个是之前明确记在「账号体系还缺什么」里的硬缺口：没有它们，离职员工的
+// 账号只能靠 scripts/db.mjs 手搓 SQL 删，还容易漏掉会话/向量/磁盘文件。
+// 校验口径与 6)/7) 完全一致：role=admin + authType=session，API Key 即使是
+// admin 签发的也不给管理权限（封住 key 泄露的爆炸半径）。
+const userLifecycle = require('./user-lifecycle')
+
+function requireAdminSession(req, res) {
+  if (req.user?.role !== 'admin') { res.status(403).json({ error: '需要管理员权限' }); return false }
+  if (req.user?.authType !== 'session') { res.status(403).json({ error: '管理操作请用网页登录后进行' }); return false }
+  return true
+}
+
+accountRouter.post('/admin/users', (req, res) => {
+  if (!requireAdminSession(req, res)) return
+  try {
+    const result = userLifecycle.createUser({
+      username: req.body?.username, password: req.body?.password, role: req.body?.role || 'user'
+    })
+    if (result.error) return res.status(result.status).json({ error: result.error })
+    recordAudit({
+      userId: req.user.userId, actor: req.user.username, action: 'admin.user_create',
+      target: result.id, detail: { username: req.body.username, role: result.role }, ip: req.ip
+    })
+    res.json(result)
+  } catch (err) {
+    console.error('创建用户失败', err)
+    res.status(500).json({ error: err.message })
+  }
+})
+
+accountRouter.post('/admin/users/:id/password', (req, res) => {
+  if (!requireAdminSession(req, res)) return
+  try {
+    if (req.params.id === req.user.userId) {
+      return res.status(400).json({ error: '请走「修改密码」入口改自己的密码' })
+    }
+    const result = userLifecycle.resetPassword(req.params.id, req.body?.password)
+    if (result.error) return res.status(result.status).json({ error: result.error })
+    recordAudit({
+      userId: req.user.userId, actor: req.user.username, action: 'admin.user_reset_password',
+      target: req.params.id, detail: { revokedSessions: result.revokedSessions }, ip: req.ip
+    })
+    res.json(result)
+  } catch (err) {
+    console.error('重置密码失败', err)
+    res.status(500).json({ error: err.message })
+  }
+})
+
+accountRouter.delete('/admin/users/:id', (req, res) => {
+  if (!requireAdminSession(req, res)) return
+  try {
+    const target = db.prepare('SELECT id, username, role FROM users WHERE id = ?').get(req.params.id)
+    if (!target) return res.status(404).json({ error: '用户不存在' })
+    const allowed = userLifecycle.canDelete(target, req.user.userId)
+    if (allowed.error) return res.status(allowed.status).json({ error: allowed.error })
+    // 显式确认闸门：删号不可逆且波及多个存储，误点一下代价太高
+    if (req.body?.confirm !== true && req.query?.confirm !== 'yes') {
+      return res.status(400).json({ error: '删除用户及全部数据不可逆，必须带 confirm: true（或 ?confirm=yes）' })
+    }
+    const result = userLifecycle.deleteUser(req.params.id)
+    if (result.error) return res.status(result.status).json({ error: result.error })
+    recordAudit({
+      userId: req.user.userId, actor: req.user.username, action: 'admin.user_delete',
+      target: req.params.id, detail: { username: result.username, removed: result.removed, counts: result.counts }, ip: req.ip
+    })
+    res.json(result)
+  } catch (err) {
+    console.error('删除用户失败', err)
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 9) 管理员：运行指标快照（ops-metrics + ops-alert）
+// ---------------------------------------------------------------------------
+accountRouter.get('/admin/ops/metrics', (req, res) => {
+  if (!requireAdminSession(req, res)) return
+  try {
+    const metrics = require('./ops-metrics').getSnapshot()
+    const alerts = require('./ops-alert').getErrorStats()
+    res.json({ ok: true, metrics, alerts })
+  } catch (err) {
+    console.error('读取运行指标失败', err)
+    res.status(500).json({ error: err.message })
+  }
+})
+
 module.exports = { accountRouter }

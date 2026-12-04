@@ -9,6 +9,7 @@ const { licenseGate } = require('./license')
 const { resolveTenant } = require('./tenant-resolve')
 const { assertProductionConfig, attachSecurity } = require('./security')
 const { attachRequestContext, attachGraceful, markReady } = require('./runtime')
+const { attachMetrics } = require('./ops-metrics')
 const { registerPublicRoutes } = require('./routes/public')
 const { registerProtectedRoutes } = require('./routes')
 const { registerErrorHandlers } = require('./routes/error-handler')
@@ -46,6 +47,8 @@ assertProductionConfig()
 attachSecurity(app)
 attachRequestContext(app)
 app.use(resolveTenant) // 多租户：必须在 /api/auth 与 requireAuth 之前——登录和鉴权都要在正确的库里查用户
+// 运行指标：挂在鉴权之前，401/404 这类"没进业务路由就结束"的请求也要计入
+attachMetrics(app)
 // AG-UI 对话消息会带完整 history，容易超过默认 100KB——放宽到 500KB 够用
 app.use(express.json({ limit: '500kb' }))
 app.use(httpLog) // 挂在请求上下文之后：每行访问日志自动带 requestId

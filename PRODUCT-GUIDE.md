@@ -655,11 +655,16 @@ curl -s -X POST "http://<host>:3000/api/keys/<KEY_ID>/revoke" -H "Authorization:
 curl -s -X POST 'http://<host>:3000/api/auth/logout' -H "Authorization: Bearer $TOKEN"
 ```
 
-**普通用户怎么来**：默认租户是**开放自助注册**（`POST /api/auth/register`，用户名 3–32 位字母数字 `_` `-`、密码 ≥6 位、按 IP 每小时限流）；非默认租户可由平台管理员创建时设置邀请码，未持码无法注册（`inviteRequired: true`，猜码也有独立限流）。管理员不能代建账号，只能注册后停用 / 调配额。客户已有门户时，可用 SSO 票据交换自动建用户（`server/sso.js`），员工无需注册。
+**普通用户怎么来**：默认租户是**开放自助注册**（`POST /api/auth/register`，用户名 3–32 位字母数字 `_` `-`、密码 ≥6 位、按 IP 每小时限流）；非默认租户可由平台管理员创建时设置邀请码，未持码无法注册（`inviteRequired: true`，猜码也有独立限流）。管理员也可通过 `POST /api/admin/users` 代建账号（用户名格式/密码 ≥8 位校验照旧，不走 IP 限流和邀请码）。客户已有门户时，可用 SSO 票据交换自动建用户（`server/sso.js`），员工无需注册。
+
+**管理员账号运维**（均需 admin + 网页 session，API Key 不行）：
+- `POST /api/admin/users` `{username, password, role?}` 代建账号（role 默认 user）；
+- `POST /api/admin/users/:id/password` `{password}` 重置密码，**撤销该用户全部 session**（离职/泄露场景，旧设备立即下线）；
+- `DELETE /api/admin/users/:id?confirm=yes` 彻底删号，连带清会话/用量/附件文件/图片/向量索引/API Key/Webhook，审计留痕但 user_id 匿名化；防自锁（不能删自己、不能删最后一个 admin）。
 
 ### 5.7 账号体系还缺什么
 
-- 没有「管理员代建账号 / 重置他人密码 / 删除用户」接口；合规删除目前要靠 `scripts/db.mjs` 手工执行，且需连带清理 `model_usage`、`audit_log` 与磁盘文件。
+- 管理员代建 / 重置 / 删除已补齐（见上）；**没有**自助改绑邮箱/手机、无组织架构同步删除（走 SSO 或手工触发删号接口）。
 - **已有自绘票据 SSO**（`SSO_ISSUERS` + `POST/GET /api/auth/sso` + 双向单点登出），见 `server/sso.js` 与 `demo/customer-system/`；**没有**标准 OIDC / SAML / LDAP / 企业微信钉钉对接，也没有组织架构同步。
 - License 已支持到期/超额提示，`LICENSE_ENFORCE=1` 时拒绝新登录；**没有**试用期自动开通、按客户/坐席计费和支付系统。
 - 用户名在**各自租户库内唯一**（分库后自然隔离），不是跨租户全局唯一；同一外部身份在不同租户会映射为不同本地用户。
