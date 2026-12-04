@@ -125,7 +125,9 @@ function attachSecurity(app) {
         cb(new Error('CORS：来源不在白名单内'))
       },
       methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-Id'],
+      // X-Tenant-Id：多租户前端从客户门户域名跨域调用时必须带上，否则浏览器预检会拒。
+      // X-SSO-Signature / X-Signature 是服务端到服务端的回调，不走浏览器 CORS，无需加入。
+      allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-Id', 'X-Tenant-Id'],
       credentials: true,
       maxAge: 600
     }))

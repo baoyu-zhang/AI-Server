@@ -285,7 +285,7 @@ POST /hooks/ai-server
 Content-Type: application/json
 X-Event: run.finished
 X-Signature: sha256=<hex>
-X-Delivery-Id: <webhook id>
+X-Delivery-Id: <deliveryId（每次投递唯一，重试不变）>
 
 {"event":"run.finished","payload":{...},"timestamp":1731470000000}
 ```
@@ -310,7 +310,9 @@ def verify(raw_body: bytes, sig_header: str, secret: str) -> bool:
     return hmac.compare_digest(expected, sig_header or '')
 ```
 
-> 投递是 fire-and-forget：5 秒超时、失败只写审计、不重试。**需要可靠投递请在你们侧落队列表**，这是当前明确的能力边界。
+> 投递是 fire-and-forget（不拖慢对话主流程），但**已经具备可靠投递**：每次投递先落 `webhook_deliveries` 表（body/签名一次定型），失败后按 1min→5min→30min 退避重试，最多 `WEBHOOK_RETRY_MAX`（默认 5）次；进程重启后未完成任务会自动恢复。同一投递的每次重试都带**同一个 `X-Delivery-Id`**，接收方必须按它做幂等去重。投递状态可在 `GET /api/webhooks/:id/deliveries` 查看（`success` / `failed` / `exhausted`）。
+>
+> 仍需注意：重试不是永久队列，5 次用尽后状态为 `exhausted`，不会再自动投递；极高可靠场景仍建议在接收侧把事件落本地队列后再处理。
 
 ### 3.4 通道三：MCP —— 让 Agent 反过来调你们系统的 API
 
@@ -406,8 +408,10 @@ curl -N -X POST 'http://<host>:3000/agui' \
 | --- | --- | --- | --- |
 | POST | `/api/auth/register` | 自助注册 `{username,password}` | 无（有 IP 限流） |
 | POST | `/api/auth/login` | 登录拿 token | 无 |
-| POST | `/api/auth/logout` | 注销当前 session | session |
+| POST | `/api/auth/logout` | 注销当前 session；若有 SSO 映射且配了 `logoutUrl`，反通道通知客户门户 | session |
 | GET | `/api/auth/me` | 当前身份 | 任一 |
+| GET/POST | `/api/auth/sso` | SSO 票据换 session（支持 `?redirect=/path`，token 放 URL fragment） | 无（票据即凭证） |
+| POST | `/api/auth/sso/logout` | 客户门户发起单点登出，作废旧用户全部 session | 无（登出票据即凭证） |
 | GET | `/api/health` | 健康检查 | 无 |
 | GET | `/api/branding` | **品牌 + 脱敏许可状态**（登录页用，见 3.7） | 无 |
 | POST | `/v1/chat/completions` | **OpenAI 兼容聊天** | 任一（推荐 API Key） |
@@ -427,10 +431,16 @@ curl -N -X POST 'http://<host>:3000/agui' \
 | PATCH | `/api/admin/users/:id/quota` | 改每日配额 | **admin + session** |
 | PATCH | `/api/admin/users/:id/status` | 停用 / 启用 | **admin + session** |
 | GET | `/api/admin/audit`、`/api/admin/usage` | 全局审计 / 用量 | **admin + session** |
+| GET/POST | `/api/admin/tenants` | 租户列表 / 新建租户（可设邀请码、每日 Token 限额） | **默认租户 admin + session** |
+| PATCH | `/api/admin/tenants/:id/{invite,limits,models,provider-key,status}` | 邀请码 / 限额 / 模型白名单 / BYOK / 启停 | **默认租户 admin + session** |
+| GET | `/api/admin/tenants/:id/{usage,bill,export}` | 租户用量、账单、导出快照 | **默认租户 admin + session** |
+| DELETE | `/api/admin/tenants/:id` | 删除租户（body 需 `confirm: <id>`） | **默认租户 admin + session** |
 | POST | `/api/account/password` | 改自己密码 | session |
 | GET | `/api/account/export` | 导出自己全部数据 | session |
 | GET/DELETE | `/api/memory`、`/api/memory/:id` | 长期记忆 | session |
 | DELETE | `/api/threads/:id` | 删除会话 | session |
+
+> **租户识别**：非默认租户的请求必须带 `X-Tenant-Id: <租户ID>`；开启 `TENANT_HOST_MODE=1` 后也可用 `https://<tenant>.<TENANT_BASE_DOMAIN>` 子域名。两者都没带则落到 `default` 租户。前端跨域调用时，服务端 `CORS_ORIGINS` 白名单需同时允许 `X-Tenant-Id` 请求头（当前已加入）。
 
 ### 3.7 通道五：品牌与许可配置（无需鉴权，换客户不用重建镜像）
 
@@ -485,7 +495,9 @@ npm run license:generate -- --customer '某某科技有限公司' --seats 30 --e
 | 已有调大模型的代码，只想换个供应商 | 3.2 `/v1`，改 base_url | 半小时 |
 | 要把 AI 结果写回业务表 / 触发流程 | 3.2 + 3.3 Webhook | 2–3 天 |
 | 要 AI 在对话里查你们的数据 | 3.2 + 3.4 MCP | 2–5 天（取决于你们侧 MCP 实现） |
-| 要把聊天 UI 嵌进现有门户，保留统一登录 | 3.5 AG-UI（+ 后续 SSO） | 1–2 周 |
+| 要把聊天 UI 嵌进现有门户，保留统一登录 | 3.5 AG-UI + SSO 票据免登录（见 `server/sso.js`） | 3–5 天 |
+| 希望 AI 在对话中查客户系统的数据 | 3.2 `/v1` + 3.4 MCP | 2–5 天 |
+| 希望结果/审批事件自动回写业务系统 | 3.2 `/v1` + 3.3 Webhook | 2–3 天 |
 | 只想先让人用起来 | 直接开我们自带的网页 | 半天 |
 
 ---
@@ -643,14 +655,14 @@ curl -s -X POST "http://<host>:3000/api/keys/<KEY_ID>/revoke" -H "Authorization:
 curl -s -X POST 'http://<host>:3000/api/auth/logout' -H "Authorization: Bearer $TOKEN"
 ```
 
-**普通用户怎么来**：目前是**开放自助注册**（`POST /api/auth/register`，用户名 3–32 位字母数字 `_` `-`、密码 ≥6 位、按 IP 每小时限流）。管理员不能代建账号，只能注册后停用 / 调配额。
+**普通用户怎么来**：默认租户是**开放自助注册**（`POST /api/auth/register`，用户名 3–32 位字母数字 `_` `-`、密码 ≥6 位、按 IP 每小时限流）；非默认租户可由平台管理员创建时设置邀请码，未持码无法注册（`inviteRequired: true`，猜码也有独立限流）。管理员不能代建账号，只能注册后停用 / 调配额。客户已有门户时，可用 SSO 票据交换自动建用户（`server/sso.js`），员工无需注册。
 
-### 5.7 账号体系还缺什么（第二阶段待办）
+### 5.7 账号体系还缺什么
 
 - 没有「管理员代建账号 / 重置他人密码 / 删除用户」接口；合规删除目前要靠 `scripts/db.mjs` 手工执行，且需连带清理 `model_usage`、`audit_log` 与磁盘文件。
-- 没有 SSO / OIDC / 企业微信钉钉登录、没有组织架构同步。
-- 没有试用期、License 到期停用、按客户/坐席计费——目前只有按用户每日 token 配额。
-- 用户名是**全局唯一**（没有租户维度），这是「一套系统只服务一家公司」的前提。
+- **已有自绘票据 SSO**（`SSO_ISSUERS` + `POST/GET /api/auth/sso` + 双向单点登出），见 `server/sso.js` 与 `demo/customer-system/`；**没有**标准 OIDC / SAML / LDAP / 企业微信钉钉对接，也没有组织架构同步。
+- License 已支持到期/超额提示，`LICENSE_ENFORCE=1` 时拒绝新登录；**没有**试用期自动开通、按客户/坐席计费和支付系统。
+- 用户名在**各自租户库内唯一**（分库后自然隔离），不是跨租户全局唯一；同一外部身份在不同租户会映射为不同本地用户。
 
 ---
 
@@ -891,6 +903,22 @@ npm run restore -- <文件名.tar.gz> --force # 真恢复：停服务后再执�
 | `LICENSE_FILE` | 否 | `$APP_DATA_DIR/license.json` | 许可文件路径，见 3.7 |
 | `LICENSE_SIGN_SECRET` | 否 | 空（不验签） | 必须与签发许可时用的密钥一致；不配时状态为 `unsigned`，不阻断 |
 | `LICENSE_ENFORCE` | 否 | `0` | `1` 才在到期 / 超额 / 签名异常时拒绝新登录；**没放许可文件前别开** |
+| `SSO_ISSUERS` | 否 | 空（SSO 返回 503） | JSON 数组：`[{"iss":"oa","secret":"<≥32位随机串>","logoutUrl":"https://.../sso/logout-callback"}]`；配置后启用 `/api/auth/sso*` |
+| `SSO_TICKET_TTL_S` | 否 | `300` | 票据最大有效期（秒）；`exp` 超过上限会被拒，防长期票 |
+| `SSO_MAX_FAILS` / `SSO_FAIL_WINDOW_MS` | 否 | `20` / `900000` | 票据校验失败按 IP 计数限流 |
+| `SSO_LOGOUT_NOTIFY_TIMEOUT_MS` | 否 | `5000` | 我方登出反通道通知客户门户的超时 |
+| `MCP_SERVERS` | 否 | 空 | JSON 数组，容器/离线交付的推荐配置方式；与 `MCP_CONFIG_FILE` 同时给时优先 |
+| `MCP_CONFIG_FILE` | 否 | `./mcp.json` | 裸机部署用的 MCP 配置文件路径 |
+| `WEBHOOK_ALLOW_PRIVATE` | 否 | `0` | 仅本地联调允许回调内网地址；**生产不要开**（SSRF 防护） |
+| `WEBHOOK_RETRY_MAX` / `WEBHOOK_DELIVERY_TIMEOUT_MS` | 否 | `5` / `5000` | 投递总尝试上限（含首次）/ 单次投递超时 |
+| `WEBHOOK_RETRY_BACKOFF_STEPS_MS` / `WEBHOOK_RETRY_POLL_INTERVAL_MS` | 否 | `60000,300000,1800000` / `30000` | 退避阶梯 / 重试任务轮询间隔 |
+| `WEBHOOK_DELIVERY_RETENTION_DAYS` | 否 | `30` | 投递记录保留天数 |
+| `TENANT_HOST_MODE` / `TENANT_BASE_DOMAIN` | 否 | `0` / 空 | 开启 Host 子域名租户识别，并限定只认 `*.base.domain` |
+| `TENANT_INVITE_REQUIRED` | 否 | `0` | 创建租户时是否强制邀请码（也可由平台 admin 单独设置） |
+| `CORS_ORIGINS` | 否 | 空（同源） | 跨站前端调用时的来源白名单，逗号分隔；请求头白名单已含 `X-Tenant-Id` |
+| `SCENARIO` | 否 | `recruitment` | `recruitment` / `contract` / `order` / `jobseeker` |
+| `MAX_CONTEXT_TOKENS` | 否 | `6000`（交付模板 `8000`） | 上下文裁剪阈值；过低会把早期对话整段切掉 |
+| `PUBLIC_DEPLOY` | 否 | `0` | `1` 或非 Railway 公网环境时启用严格生产自检（弱口令 / 缺 Key 直接拒启） |
 
 ### 6.6 故障速查
 
@@ -922,6 +950,8 @@ npm run restore -- <文件名.tar.gz> --force # 真恢复：停服务后再执�
 > **进度（2026-11-13）**：四个工作包**已全部落地**（第一包见 7.1.1，第二包见 7.1.2–7.1.4 各自的「本期已落地」）。主 `Dockerfile` / `railway.json` 一行未动，线上 Railway 服务不受影响。
 >
 > **仍需外部配合 / 真机验证的**：协议四件套目前是**模板草案**，含 `{{占位符}}`，必须由执业律师结合实际运营主体审核后才能签署；离线镜像构建 / `docker compose up` / 客户机健康检查仍未在有 Docker 的机器上跑过；CI 配置已写好但没在 GitHub 上实跑。这三项不因本轮代码完成而自动消失。
+
+> **2026-12-04 按代码校正**：本章早前版本把 SSO、Webhook 重试、单测误记为「未做」，均已由后续提交落地。现状以 `server/sso.js`、`server/webhook-store.js`、`server/package.json` 与第 3、6 节为准；本章历史描述仅在记录当时进度，不代表当前能力。
 
 #### 7.1.1 去 demo 痕迹（已确认：下面这些都会进交付镜像）
 
@@ -989,7 +1019,7 @@ npm run restore -- <文件名.tar.gz> --force # 真恢复：停服务后再执�
 | 离线包带齐交付物 | ✅ `build-offline-bundle.sh` 现在随包复制 `LICENSE`、`CHANGELOG.md`、`docs/`、`templates/`，`SHA256SUMS` 改为动态枚举 |
 | CI 门禁 | ✅ `.github/workflows/verify.yml`：npm ci → 前端构建 → 后端 `node --check` → 交付物 / 版本号 / JSON 模板静态断言；把需运行服务与真实 API Key 的 `verify-all.sh` 明确留给预发人工跑 |
 | 按客户 / 坐席**计费**、支付、试用自动开通 | ⬜ 未做。等首个客户点名再做，很可能对方先问「能不能接我们 OA」（现成的 `/v1` + Webhook） |
-| 单测、staging 环境 | ⬜ 未做。`npm test` 仍是占位 |
+| 单测、staging 环境 | ⚠️ 单测已落地：`npm --prefix server test` 串联 20+ 个测试文件（场景、契约、订单、招聘、异步上下文、记忆、租户隔离、向量并发、恢复边界、事件总线、分页、AG-UI 协议 vitest 等），另有 `eval:all` 六层评测；staging 环境仍未搭建，需真实 API Key / 起服务的 `verify-all.sh` 仍由预发人工跑 |
 
 **验证**：许可生成 → 有效 → 篡改 seats 判 `invalid` → 过期判 `expired`（默认不阻断）→ 未配密钥判 `unsigned` → `LICENSE_ENFORCE=1` 时闸门返回 403 且 `next()` 未调用、非登录路径放行 → 恢复有效文件后回到 `valid`；脱敏视图不含 `signature` / `licenseId`；带许可文件真实启动服务后 `/api/branding` 返回 `license.status: valid`。
 
@@ -1013,7 +1043,8 @@ npm run restore -- <文件名.tar.gz> --force # 真恢复：停服务后再执�
 
 ### 7.2 明确不做（除非触发条件出现）
 
-- **多租户 `tenant_id`**：9 张表、60+ 处 SQL、全局向量索引 / `candidates.json` / 全局 admin 都要改，3–4 周；目标是每客户独立部署时不需要。
+- **多租户 `tenant_id`（单库共享表方案）**：当前采用「一租户一 SQLite 库 + 注册表路由」，已满足私有化/按部门隔离；改成单库多租户需 9 张表、60+ 处 SQL、全局向量索引 / `candidates.json` / 全局 admin 都要动，3–4 周，非必要不做。
 - **P3 架构**：Postgres + Redis + 对象存储 + 多实例。最贵的一块是 SQLite 同步 API 改异步（12 文件 64+ 处调用点，会沿调用链传染到 SSE 路由），单人 4–8 周。
-- **SSO / OIDC**：目前没有，客户若要求需 1–2 周新写。
+- **标准 OIDC / SAML / LDAP / 组织架构同步**：**自绘票据 SSO 已实现**（`SSO_ISSUERS`、`/api/auth/sso*`、双向单点登出，见 `server/sso.js` 与 `demo/customer-system/`）；标准协议联邦仍未做，客户点名要求时单独评估。
+- **计费 / 支付 / 自助开通**：未做，当前只有用量、账单换算和租户管理接口。
 - 以上按既定边界保持「待定」，本阶段一行未动。

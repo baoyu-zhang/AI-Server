@@ -1,0 +1,26 @@
+{
+  "name": "ai-server-client",
+  "version": "0.1.0",
+  "description": "AI-Server 统一接入 SDK：一个配置收敛 /v1、/agui、Webhook、MCP、SSO 与租户管理",
+  "license": "UNLICENSED",
+  "main": "index.cjs",
+  "types": "index.d.ts",
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "ai-client": "bin/cli.mjs"
+  },
+  "files": [
+    "index.cjs",
+    "index.d.ts",
+    "src/**/*.cjs",
+    "bin/cli.mjs",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.cjs",
+    "doctor": "node bin/cli.mjs doctor"
+  },
+  "dependencies": {}
+}

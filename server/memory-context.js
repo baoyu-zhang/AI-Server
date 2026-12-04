@@ -219,7 +219,8 @@ async function buildMemoryContext(userId, query, messages) {
     prompt,
     injectedIds: injected.map(m => m.id),
     stats: {
-      total: all.length,
+      total: injected.length,
+      available: all.length,
       core: core.length,
       retrieved: selected.length,
       degraded,

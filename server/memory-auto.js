@@ -28,6 +28,41 @@ const AUTO_EXTRACT_ENABLED = String(process.env.MEMORY_AUTO_EXTRACT ?? '1') !== 
 const MIN_INPUT_LEN = 4
 
 /**
+ * 指令性文本识别：避免把"任务 Prompt 的格式要求"抽成长期记忆。
+ *
+ * 背景：客户系统（如招聘初筛）会把整段带格式约束的 Prompt 作为 user message 发来，
+ * 自动抽取会把「输出单个 JSON」「每项不超过 40 字」当成用户偏好存进记忆库。
+ * 这类一次性任务指令不是稳定事实，注入到后续对话只会污染上下文。
+ *
+ * 这里用多信号打分而不是单一关键词：命中 2 条以上才判定为结构化 Prompt。
+ * 单条命中（例如用户真的说"以后回答不超过 40 字"）仍当作真实偏好保留。
+ */
+const INSTRUCTION_SIGNALS = [
+  /输出\s*(单个|一个)?\s*JSON/i,
+  /不要输出|不得输出|禁止输出|只输出/i,
+  /不超过\s*\d+\s*字|少于\s*\d+\s*字|最多\s*\d+\s*字/,
+  /严格遵守|严格要求|必须遵循|评分权重|输出结构|输出格式/,
+  /={3,}[^\n]*={3,}/,                  // ===== 岗位 JD ===== 这类分隔标题
+  /```[\s\S]{20,}```/,                  // 代码块
+  /(?:^|\n)\s*\d+[.、)]\s[^\n]{4,}/    // 编号列表
+]
+
+function instructionSignalCount(text) {
+  if (typeof text !== 'string' || !text) return 0
+  let n = 0
+  for (const re of INSTRUCTION_SIGNALS) {
+    if (re.test(text)) n++
+    if (n >= 2) return n // 命中 2 条已足够判定，提前退出
+  }
+  return n
+}
+
+/** 是否像一次性任务 Prompt（命中 ≥2 个指令信号） */
+function isInstructionLike(text) {
+  return instructionSignalCount(text) >= 2
+}
+
+/**
  * 从消息数组里取"本轮"的用户文本和助手文本。
  *
  * @param {Array<{role:string, content?:any}>} messages
@@ -74,6 +109,11 @@ async function autoExtractFromRun(userId, messages) {
   if (!AUTO_EXTRACT_ENABLED || !userId) return { extracted: 0, saved: 0, skipped: true }
   const { userText, assistantText } = pickTurnText(messages)
   if (userText.length < MIN_INPUT_LEN) return { extracted: 0, saved: 0, skipped: true }
+  // 结构化任务 Prompt 的格式要求不是稳定事实，跳过抽取（否则会把「输出 JSON」存成记忆）
+  if (isInstructionLike(userText)) {
+    console.log('[memory-auto] 跳过指令性文本（命中 %d 个信号），不抽取记忆', instructionSignalCount(userText))
+    return { extracted: 0, saved: 0, skipped: true, reason: 'instruction-like' }
+  }
 
   // 关键区分：【用户说】是唯一可抽取的事实来源；【助手答】仅供理解指代，不可抽事实。
   // 为什么：助手可能幻觉出"宝玉1简历""fe-001"这类听起来合理但纯属编造的内容，
@@ -142,5 +182,7 @@ module.exports = {
   autoExtractFromRun,
   scheduleAutoExtract,
   pickTurnText,
+  isInstructionLike,
+  instructionSignalCount,
   AUTO_EXTRACT_ENABLED
 }

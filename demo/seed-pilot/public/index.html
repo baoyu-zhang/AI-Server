@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>星河人才 · 种子客户试点工作台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">星</div>
+      <div>
+        <div class="brand-name">星河人才</div>
+        <div class="brand-sub">SEED PILOT · 招聘初筛</div>
+      </div>
+    </div>
+    <nav class="nav">
+      <button class="nav-item active" data-view="candidates"><span>👥</span>候选人库</button>
+      <button class="nav-item" data-view="memory"><span>记</span>招聘记忆</button>
+      <button class="nav-item" data-view="runs"><span>⚡</span>AI 运行记录</button>
+      <button class="nav-item" data-view="integration"><span>🔌</span>接入状态</button>
+    </nav>
+    <div class="side-foot">
+      <div class="side-label">AI-SERVER</div>
+      <code id="sideUrl">--</code>
+      <div class="side-label" style="margin-top:14px">接入方式</div>
+      <div class="side-pill">统一 SDK · AG-UI</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div>
+        <h1 id="viewTitle">候选人库</h1>
+        <p id="viewSub">选择候选人，用 AI 完成简历初筛并回写业务状态</p>
+      </div>
+      <div class="top-actions">
+        <span class="badge badge-loading" id="aiBadge">正在检测 AI-Server…</span>
+        <button class="btn btn-ghost" id="refreshBtn">刷新数据</button>
+      </div>
+    </header>
+
+    <section class="view" id="view-candidates">
+      <div class="toolbar card">
+        <label>岗位
+          <select id="jobFilter"><option value="">全部岗位</option></select>
+        </label>
+        <label>搜索
+          <input id="searchInput" type="search" placeholder="姓名 / 技能 / 编号">
+        </label>
+        <div class="toolbar-right">
+          <button class="btn btn-ghost" id="batchBtn">对本岗位批量初筛</button>
+          <span class="hint" id="candidateCount"></span>
+        </div>
+      </div>
+      <div class="card table-card">
+        <table class="table">
+          <thead><tr>
+            <th>候选人</th><th>应聘岗位</th><th>初筛得分</th><th>AI 建议</th><th>业务状态</th><th>AI 运行</th><th></th>
+          </tr></thead>
+          <tbody id="candidateRows"></tbody>
+        </table>
+        <div class="empty" id="candidateEmpty" hidden>没有符合条件的候选人</div>
+      </div>
+    </section>
+
+    <section class="view hidden" id="view-memory">
+      <div class="memory-hero card">
+        <div>
+          <span class="tag tag-green">跨会话生效</span>
+          <h2>告诉 AI 一次，之后每次初筛都记得</h2>
+          <p>岗位规则保存在 AI-Server 长期记忆中。即使换一个候选人、生成一个全新会话，规则仍会参与评估；您可以随时查看和删除。</p>
+        </div>
+        <div class="memory-steps">
+          <div><b>1</b><span>保存一条招聘规则</span></div>
+          <div><b>2</b><span>对任意候选人开始初筛</span></div>
+          <div><b>3</b><span>在结果页查看记忆回执</span></div>
+        </div>
+      </div>
+
+      <div class="grid2 memory-grid">
+        <div class="card info-card">
+          <h3>新增岗位规则</h3>
+          <p class="hint">建议写清楚适用岗位、硬性条件和优先级。规则不超过 160 字。</p>
+          <label class="field-label">适用岗位
+            <select id="memoryJob"></select>
+          </label>
+          <label class="field-label">AI 要记住的规则
+            <textarea id="memoryContent" rows="5" maxlength="160" placeholder="例如：学历不作为硬性条件，重点考察近 3 年稳定性；频繁跳槽需在风险点中明确说明。"></textarea>
+          </label>
+          <div class="memory-form-foot">
+            <span class="hint" id="memoryCounter">0 / 160</span>
+            <div>
+              <button class="btn btn-ghost" id="memoryExampleBtn">填入示例</button>
+              <button class="btn btn-primary" id="memorySaveBtn">让 AI 记住</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card info-card">
+          <div class="card-head memory-head">
+            <h3>已生效的岗位规则</h3>
+            <button class="btn btn-ghost btn-sm" id="memoryRefreshBtn">刷新</button>
+          </div>
+          <p class="hint memory-source">事实来源：AI-Server 长期记忆 · 仅展示本试点岗位规则</p>
+          <div id="memoryRuleList" class="memory-rule-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="view hidden" id="view-runs">
+      <div class="card table-card">
+        <table class="table">
+          <thead><tr>
+            <th>运行 ID</th><th>候选人 / 岗位</th><th>状态</th><th>Token</th><th>Webhook</th><th>开始时间</th><th></th>
+          </tr></thead>
+          <tbody id="runRows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="view hidden" id="view-integration">
+      <div class="grid2">
+        <div class="card info-card">
+          <h3>统一 SDK 接入</h3>
+          <dl id="integrationList"></dl>
+        </div>
+        <div class="card info-card">
+          <h3>MCP 反向集成配置片段</h3>
+          <p class="hint">由 SDK 生成，可直接填到 AI-Server 的 MCP_SERVERS 环境变量。</p>
+          <pre id="mcpConfig">--</pre>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h3>Webhook 回调</h3>
+          <div>
+            <button class="btn btn-primary" id="registerWebhookBtn">注册 Webhook</button>
+            <button class="btn btn-ghost" id="loadEventsBtn">查看投递事件</button>
+          </div>
+        </div>
+        <p class="hint">注册需要 session token（API Key 无权限）。注册成功后 secret 只返回一次，本试点会保存在本地数据文件中用于验签。</p>
+        <div id="webhookEvents" class="event-list"></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div class="drawer" id="drawer" hidden>
+  <div class="drawer-head">
+    <div>
+      <div class="drawer-title" id="drawerTitle">候选人详情</div>
+      <div class="drawer-sub" id="drawerSub"></div>
+    </div>
+    <button class="icon-btn" id="drawerClose">✕</button>
+  </div>
+  <div class="drawer-body">
+    <div id="drawerCandidate"></div>
+    <div class="section-title">本轮记忆回执</div>
+    <div id="drawerMemory" class="memory-receipt"></div>
+    <div class="section-title">AI 初筛结果</div>
+    <div id="drawerResult" class="result-box"></div>
+    <div class="section-title">实时事件流 <span class="hint" id="streamHint"></span></div>
+    <pre id="streamBox" class="stream-box">点击「开始 AI 初筛」后，这里会实时显示 SDK 归一后的事件。</pre>
+    <div class="section-title">业务决策</div>
+    <div id="drawerDecision" class="decision-box"></div>
+  </div>
+</div>
+
+<div class="modal-mask hidden" id="modalMask">
+  <div class="modal">
+    <h3 id="modalTitle">二次确认</h3>
+    <p id="modalText"></p>
+    <label class="modal-label">备注 / 审批意见
+      <textarea id="modalNote" rows="3" placeholder="必填，会写入候选人决策记录"></textarea>
+    </label>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" id="modalCancel">取消</button>
+      <button class="btn btn-danger" id="modalConfirm">确认淘汰</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<script src="/app.js"></script>
+</body>
+</html>

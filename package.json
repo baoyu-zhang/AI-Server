@@ -18,7 +18,10 @@
     "license:generate": "node scripts/gen-license.mjs",
     "demo:mcp": "node demo/mcp-integration/oa-mcp-server.cjs",
     "demo:mcp:verify": "node demo/mcp-integration/verify-client.cjs",
-    "demo:customer": "node demo/customer-system/server.cjs"
+    "demo:customer": "node demo/customer-system/server.cjs",
+    "sdk:test": "node --test client/node/test/*.test.cjs && python3 -m unittest discover -s client/python -p 'test_*.py'",
+    "sdk:doctor": "node client/node/bin/cli.mjs doctor",
+    "pilot": "node demo/seed-pilot/server.cjs"
   },
   "dependencies": {
     "docx": "^9.16.2"

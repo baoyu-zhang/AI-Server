@@ -30,11 +30,45 @@ const express = require('express')
 const db = require('./db')
 const { hashPassword, verifyPassword } = require('./auth') // 复用同一套 scrypt 哈希/校验，不另写一份
 const { recordAudit } = require('./audit')
-const { listMemories, listActiveMemories, deleteMemory } = require('./memory-store') // 记忆读写直接复用现成函数
-const { reconcileIndex, deleteMemoryVector, getMemoryIndexStats } = require('./memory-vector') // 记忆向量索引对账（补建存量记忆的向量）
+const {
+  listMemories, listActiveMemories, deleteMemory, addMemory, getMemory, forgetMemory,
+  decayFactor, MEMORY_CAP, deleteByUser
+} = require('./memory-store') // 记忆读写直接复用现成函数
+const { writeFactWithJudgement } = require('./memory-write') // 手动写入也走判定，避免重复
+const { screenMemoryText } = require('./memory-compliance') // 写入前的法律底线校验（招聘歧视等）
+const { resolveMemoryUserId: resolveMemoryUserIdBase } = require('./memory-identity') // 记忆归属解析（admin 可指定终端用户，三重校验有独立单测）
+const { reconcileIndex, deleteMemoryVector, deleteMemoryVectors, getMemoryIndexStats } = require('./memory-vector') // 记忆向量索引对账（补建存量记忆的向量）
 const { deleteThread, exportUserData } = require('./threads-store') // 会话删除/数据导出收口在 store 层
 
 const accountRouter = express.Router()
+
+/**
+ * 解析本次记忆操作的实际归属用户。
+ *
+ * ===== 为什么记忆端点要开这个口子（对安全铁律①的显式例外） =====
+ * 文件头「身份只认 req.user.userId」的铁律仍然成立——本 Router 其它接口一律如此。
+ * 记忆管理是唯一的例外，原因：客户系统（服务端集成）拿管理员 API Key 接进来后，
+ * 需要替「终端用户」管理记忆池（帮面试官写入岗位规则、离职时清理其记忆）。
+ * 如果记忆端点只认调用方本人，客户每个终端用户就得各发一把 Key，接入成本不可接受。
+ *
+ * ===== 安全边界（与 AG-UI 链路同一套逻辑，抽在 memory-identity.js） =====
+ * ① 只有 role=admin 的调用方可以指定 memoryUserId（body 或 query），普通用户传了也忽略；
+ * ② 目标必须真实存在于 users 表（user_memory 有外键约束）；
+ * ③ 不合法时一律回落调用方本人，非法值不会把读写引到别人头上。
+ * 所有记忆端点的读写都以此函数结果为准；审计始终记录真实调用方（req.user）。
+ *
+ * @param {object} req Express 请求
+ * @returns {number|string} 记忆读写的归属用户 ID
+ */
+function resolveMemoryUser(req) {
+  const requested = req.body?.memoryUserId ?? req.query?.memoryUserId
+  return resolveMemoryUserIdBase({
+    role: req.user?.role,
+    requested: typeof requested === 'string' ? requested : undefined,
+    callerUserId: req.user.userId,
+    findUserById: id => db.prepare('SELECT id FROM users WHERE id = ?').get(id)
+  })
+}
 
 // ---------------------------------------------------------------------------
 // 1) 修改密码：校验旧密码 → 校验新密码长度 → 写新哈希 → 撤销其它 session
@@ -120,11 +154,12 @@ accountRouter.get('/account/export', (req, res) => {
 // ---------------------------------------------------------------------------
 accountRouter.get('/memory', async (req, res) => {
   try {
+    const memoryUserId = resolveMemoryUser(req)
     // 只返回"有效记忆"（未被新事实取代的）。
     // 原因：被取代的旧记忆已经不再注入模型，用户在管理界面看到它、
     // 又不能删（它只是被标记），会困惑。让界面只显示真正生效的那批更一致。
     // 需要看历史时用 includeSuperseded=true（管理/审计场景）。
-    const data = listActiveMemories(req.user.userId)
+    const data = listActiveMemories(memoryUserId)
 
     // ===== 索引体检：把"什么时候该调 reindex"这个判断交给系统，而不是让用户猜 =====
     // 记忆向量索引是"可重建的缓存"，SQLite 才是事实来源。两者条数对不上意味着：
@@ -139,7 +174,7 @@ accountRouter.get('/memory', async (req, res) => {
     let indexRebuildCount = 0
     try {
       const stats = await getMemoryIndexStats()
-      indexTotal = stats.byUser[req.user.userId] || 0
+      indexTotal = stats.byUser[memoryUserId] || 0
       indexOutOfSync = indexTotal !== data.length
       // 自愈次数是进程级健康指标：它增长说明索引文件被写坏过，
       // 而索引损坏的唯一原因是并发写没被挡住（见 memory-vector.js 的串行队列）。
@@ -159,7 +194,164 @@ accountRouter.get('/memory', async (req, res) => {
 })
 
 // ---------------------------------------------------------------------------
-// 3b) 长期记忆：重建向量索引
+// 3a) 长期记忆：统计（分层分布 / 容量 / 衰减档）——给「记忆管理」界面与 SDK stats
+// ---------------------------------------------------------------------------
+accountRouter.get('/memory/stats', async (req, res) => {
+  try {
+    const data = listActiveMemories(resolveMemoryUser(req))
+    const byCategory = {}
+    for (const m of data) byCategory[m.category || 'fact'] = (byCategory[m.category || 'fact'] || 0) + 1
+    const decay = { recent: 0, mid: 0, aging: 0, stale: 0 }
+    for (const m of data) {
+      const f = decayFactor(m)
+      if (f >= 1.5) decay.recent++
+      else if (f >= 1) decay.mid++
+      else if (f >= 0.6) decay.aging++
+      else decay.stale++
+    }
+    res.json({
+      ok: true,
+      total: data.length,
+      cap: MEMORY_CAP,
+      byCategory,
+      decay,
+      coreCount: data.filter(m => ['identity', 'constraint'].includes(m.category)).length
+    })
+  } catch (err) {
+    console.error('读取记忆统计失败', err)
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 3b) 长期记忆：手动写入（走 judge 判定，去重 + 冲突取代）
+// ---------------------------------------------------------------------------
+// 与自动抽取共用 writeFactWithJudgement，保证「同一件事不会存两遍」。
+// 客户系统可通过 SDK client.memory.add() 显式写入业务规则。
+accountRouter.post('/memory', async (req, res) => {
+  try {
+    const memoryUserId = resolveMemoryUser(req)
+    const content = String(req.body?.content || '').trim()
+    if (!content) return res.status(400).json({ error: 'content 不能为空' })
+    if (content.length > 200) return res.status(400).json({ error: 'content 不能超过 200 字' })
+    // 合规前置：长期记忆会跨会话持续生效，歧视性表述一旦写入会被逐轮放大。
+    // 这里拒绝法律底线级内容；灰色表述放行但带 risk 信息供界面提示与审计。
+    const compliance = screenMemoryText(content)
+    if (compliance.level === 'reject') {
+      recordAudit({
+        userId: req.user.userId, actor: req.user.username, action: 'account.memory_add_rejected',
+        target: content.slice(0, 80), ip: req.ip,
+        detail: { category: compliance.category, matched: compliance.matched, memoryUserId }
+      })
+      return res.status(422).json({ error: compliance.message, compliance })
+    }
+    // 分类与重要性交给 judgeMemory 统一判定，避免手动写入绕过去重/冲突规则
+    const result = await writeFactWithJudgement(memoryUserId, content, { source: 'manual' })
+    // ok:false 在 writeFactWithJudgement 里表示 NOOP（去重/已被覆盖），不是服务端错误
+    if (!result.ok && result.operation === 'SKIP') return res.status(500).json({ error: '写入失败' })
+    if (result.ok) {
+      recordAudit({
+        userId: req.user.userId, actor: req.user.username,
+        action: compliance.level === 'risk' ? 'account.memory_add_risk' : 'account.memory_add',
+        target: String(result.id || content).slice(0, 80), ip: req.ip,
+        detail: {
+          ...(compliance.level === 'risk'
+            ? { riskCategory: compliance.category, matched: compliance.matched }
+            : {}),
+          memoryUserId // 归属与调用方不同时（admin 代终端用户写入），审计里可追溯
+        }
+      })
+    }
+    res.json({ ok: true, compliance, memoryUserId, ...result })
+  } catch (err) {
+    console.error('写入记忆失败', err)
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 3c) 长期记忆：修改单条（内容/重要性/分类）
+// ---------------------------------------------------------------------------
+// 删除旧条目 + 写入新条目（保留原 id 不可变语义，用 supersede 关联）。
+// 走 addMemory 而不是直接 UPDATE，是为了让重要性与分类重新过一遍校验。
+accountRouter.patch('/memory/:id', (req, res) => {
+  try {
+    const memoryUserId = resolveMemoryUser(req)
+    const actorUserId = req.user.userId // 审计始终记真实调用方，与归属分离
+    const old = getMemory(memoryUserId, req.params.id)
+    if (!old) return res.status(404).json({ error: '记忆不存在或无权修改' })
+    const content = String(req.body?.content ?? old.content).trim()
+    if (!content || content.length > 200) {
+      return res.status(400).json({ error: 'content 必须为 1–200 字' })
+    }
+    // 修改是写入的绕行通道：同样必须过合规校验，否则「先存正常规则再改成歧视规则」就能绕过
+    const compliance = screenMemoryText(content)
+    if (compliance.level === 'reject') {
+      recordAudit({
+        userId: actorUserId, actor: req.user.username, action: 'account.memory_update_rejected',
+        target: String(req.params.id), ip: req.ip,
+        detail: { category: compliance.category, matched: compliance.matched, memoryUserId }
+      })
+      return res.status(422).json({ error: compliance.message, compliance })
+    }
+    deleteMemory(memoryUserId, req.params.id)
+    deleteMemoryVector(memoryUserId, Number(req.params.id)).catch(() => {})
+    const importance = Number.isFinite(req.body?.importance)
+      ? Math.max(0, Math.min(100, req.body.importance)) : old.importance
+    const category = ['identity', 'constraint', 'fact', 'preference', 'skill', 'project'].includes(req.body?.category)
+      ? req.body.category : old.category
+    const added = addMemory(memoryUserId, content, { importance, category, confidence: old.confidence })
+    if (!added.saved && !added.id) return res.status(500).json({ error: '修改失败' })
+    recordAudit({
+      userId: actorUserId, actor: req.user.username,
+      action: compliance.level === 'risk' ? 'account.memory_update_risk' : 'account.memory_update',
+      target: String(req.params.id), ip: req.ip,
+      detail: {
+        ...(compliance.level === 'risk'
+          ? { riskCategory: compliance.category, matched: compliance.matched }
+          : {}),
+        memoryUserId
+      }
+    })
+    res.json({ ok: true, id: added.id, content: added.content, importance, category, compliance })
+  } catch (err) {
+    console.error('修改记忆失败', err)
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 3d) 长期记忆：历史链（被取代的旧记忆，用于「这条规则以前是什么」）
+// ---------------------------------------------------------------------------
+accountRouter.get('/memory/history', (req, res) => {
+  try {
+    const all = listMemories(resolveMemoryUser(req), { includeSuperseded: true })
+    const superseded = all.filter(m => m.supersededBy)
+    res.json({ ok: true, data: superseded, total: superseded.length })
+  } catch (err) {
+    console.error('读取记忆历史失败', err)
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 3e) 长期记忆：导出（客户换部署/换模型时把记忆带走）
+// ---------------------------------------------------------------------------
+// 安全铁律：默认只导出 req.user.userId 自己的数据；admin 可通过 ?memoryUserId=
+// 导出指定终端用户的记忆（换部署/换模型迁移场景），目标必须真实存在，非法值回落本人。
+accountRouter.get('/memory/export', (req, res) => {
+  try {
+    const data = listMemories(resolveMemoryUser(req), { includeSuperseded: true })
+    res.setHeader('Content-Disposition', 'attachment; filename="ai-server-memory.json"')
+    res.json({ ok: true, version: 1, exportedAt: Date.now(), count: data.length, data })
+  } catch (err) {
+    console.error('导出记忆失败', err)
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 3f) 长期记忆：重建向量索引
 // ---------------------------------------------------------------------------
 // 为什么需要这个接口：记忆的向量索引是"可重建的缓存"，
 // SQLite 才是事实来源。功能上线前写入的存量记忆没有向量，
@@ -167,7 +359,7 @@ accountRouter.get('/memory', async (req, res) => {
 // 这个接口把该用户的存量记忆补建进索引，一次调用解决。
 accountRouter.post('/memory/reindex', async (req, res) => {
   try {
-    const userId = req.user.userId
+    const userId = resolveMemoryUser(req)
     const memories = listActiveMemories(userId).map(m => ({
       id: m.id, content: m.content, userId, category: m.category, importance: m.importance
     }))
@@ -182,23 +374,61 @@ accountRouter.post('/memory/reindex', async (req, res) => {
 })
 
 // ---------------------------------------------------------------------------
+// 3g) 长期记忆：一键清空（合规删除闭环 —— 个保法/PIPL 的删除权要能一次行权）
+// ---------------------------------------------------------------------------
+// 注意注册顺序：必须挂在 DELETE /memory/:id 之前，否则 'all' 会被当成 :id 处理。
+// 为什么加 confirm 闸门：这是批量不可逆操作，一次误调用就清空整个记忆池；
+// 要求显式携带 confirm=yes（或 body {confirm:true}）才能执行。
+accountRouter.delete('/memory/all', async (req, res) => {
+  try {
+    const memoryUserId = resolveMemoryUser(req)
+    const confirmed = req.query?.confirm === 'yes' || req.body?.confirm === true
+    if (!confirmed) {
+      return res.status(400).json({
+        error: '清空全部记忆是不可逆操作，必须显式确认：DELETE /api/memory/all?confirm=yes（或 body {confirm:true}）'
+      })
+    }
+    // 先取全部记忆 id（含被取代的历史），清空后把向量索引一并清掉，
+    // 否则检索还会召回已删除的条目，模型判定时会拿到"查无实据"的候选。
+    const all = listMemories(memoryUserId, { includeSuperseded: true })
+    const deleted = deleteByUser(memoryUserId)
+    if (all.length) {
+      deleteMemoryVectors(memoryUserId, all.map(m => m.id)).catch(err => {
+        console.warn('[account] 清空记忆向量失败：', err.message)
+      })
+    }
+    recordAudit({
+      userId: req.user.userId, actor: req.user.username, action: 'account.memory_clear',
+      target: String(memoryUserId), ip: req.ip,
+      detail: { deleted, memoryUserId } // 归属与调用方不同时（admin 代终端用户清空）可追溯
+    })
+    res.json({ ok: true, deleted, memoryUserId })
+  } catch (err) {
+    console.error('清空记忆失败', err)
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ---------------------------------------------------------------------------
 // 4) 长期记忆：删除单条
 // ---------------------------------------------------------------------------
 accountRouter.delete('/memory/:id', (req, res) => {
   try {
-    // deleteMemory(userId, id) 内部把 user_id 一起写进 WHERE，别人的 id 传进来也删不动。
+    const memoryUserId = resolveMemoryUser(req)
+    // deleteMemory(memoryUserId, id) 内部把 user_id 一起写进 WHERE，别人的 id 传进来也删不动。
     // :id 来自 URL（不可信），作为参数传给参数化 SQL，绝不拼字符串。
-    const ok = deleteMemory(req.user.userId, req.params.id)
+    const ok = deleteMemory(memoryUserId, req.params.id)
     // 404 同时覆盖「不存在」与「不属于你」：不区分，避免泄露记忆 id 的存在性
     if (!ok) return res.status(404).json({ error: '记忆不存在或无权删除' })
     // 同步清向量索引：否则检索还会召回已删除的记忆，
     // 而它的正文已经不在库里，模型判定时会拿到一条查无实据的候选。
-    deleteMemoryVector(req.user.userId, Number(req.params.id)).catch(err => {
+    deleteMemoryVector(memoryUserId, Number(req.params.id)).catch(err => {
       console.warn('[account] 清理记忆向量失败：', err.message)
     })
     recordAudit({
       userId: req.user.userId, actor: req.user.username, action: 'account.memory_delete',
-      target: req.params.id, ip: req.ip
+      target: req.params.id, ip: req.ip,
+      detail: { memoryUserId } // admin 代终端用户删除时，审计可追溯到归属
     })
     res.json({ ok: true })
   } catch (err) {

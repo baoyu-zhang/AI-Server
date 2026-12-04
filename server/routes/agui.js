@@ -31,8 +31,26 @@ const { bus } = require('../event-bus')
 const { isKnownModel, listModels } = require('../models')
 const { getScenario } = require('../scenario-registry')
 const { claimSession } = require('../session-ownership')
+const db = require('../db')
 
 const eventEncoder = new EventEncoder()
+
+/**
+ * 解析记忆归属用户：客户系统（服务端集成）可为「终端用户」指定独立的记忆空间。
+ * 安全边界（三重校验，纯逻辑抽在 memory-identity.js，有独立单测）：
+ *  ① 只有 role=admin 的调用方可以指定（普通用户传了也忽略，防止越权读写他人记忆）；
+ *  ② 目标用户必须真实存在于 users 表（user_memory 有外键约束，否则写入直接失败）；
+ *  ③ 不合法时一律回落到调用方自己的 userId，不让非法值污染注入链路。
+ */
+const { resolveMemoryUserId: resolveMemoryUserIdBase } = require('../memory-identity')
+function resolveMemoryUserId(req, callerUserId) {
+  return resolveMemoryUserIdBase({
+    role: req.user?.role,
+    requested: req.body?.forwardedProps?.memoryUserId,
+    callerUserId,
+    findUserById: id => db.prepare('SELECT id FROM users WHERE id = ?').get(id)
+  })
+}
 
 function registerAguiRoutes(app, deps) {
   const { aguiRateLimit, tenantAllowedModels } = deps
@@ -109,6 +127,8 @@ function registerAguiRoutes(app, deps) {
     const thinking = typeof rawThinking === 'boolean' ? rawThinking : undefined
     // requireAuth 已在中间件层保证 req.user 存在，这里非空断言是给读代码的人看的
     const userId = req.user.userId
+    // 记忆可归属到客户系统的终端用户（admin 显式指定且目标存在），会话/附件/用量仍归调用方本人
+    const memoryUserId = resolveMemoryUserId(req, userId)
     // 会话附件必须归属当前用户：B 用户不能借 A 的 sessionId 读 A 的附件
     if (!claimSession(sessionId, userId)) {
       return res.status(403).json({ error: '会话归属其他用户，拒绝访问' })
@@ -296,7 +316,8 @@ function registerAguiRoutes(app, deps) {
         console.log('[agui] resume 处理中断 %s，approved=%s', interruptId, approved)
       }
 
-      const serverTools = createTools(sessionId, userId, {
+      // remember/forget 写入归属终端用户（与注入同源），其它工具仍用调用方身份
+      const serverTools = createTools(sessionId, memoryUserId, {
         // 模型声明计划时立刻下发：整数组 replace，理由见 buildPlan 上方注释
         onPlan: ({ goal, steps }) => {
           // 上一轮的计划不能残留：用户换了个任务时，旧步骤留在界面上会让人以为并行跑了两件事
@@ -346,7 +367,7 @@ function registerAguiRoutes(app, deps) {
       // 记忆上下文：核心记忆全量注入 + 一般记忆按当前问题向量检索。
       // 这里必须 await —— 检索要跑 embedding 模型。chat-core 保持同步是为了不破坏流式，
       // 所以异步部分放在路由层做完再传进去。
-      const memoryContext = await buildMemoryContext(userId, '', chatMessages)
+      const memoryContext = await buildMemoryContext(memoryUserId, '', chatMessages)
       if (memoryContext.stats.total) {
         console.log('[agui] 记忆注入：核心 %d 条 + 检索 %d 条（共 %d 条%s）',
           memoryContext.stats.core, memoryContext.stats.retrieved, memoryContext.stats.total,
@@ -357,7 +378,8 @@ function registerAguiRoutes(app, deps) {
       const { result, meta } = chatStream = prepareChatStream({
         messages: chatMessages,
         sessionId,
-        userId, // 注入跨会话长期记忆（system 层），remember/forget 工具写入也靠它归属
+        userId, // 会话/工具/记账归属调用方本人
+        memoryUserId, // 记忆注入与 remember/forget 写入归属终端用户（chat-core 透传给工具层）
         memoryContext, // 预构建的记忆上下文（不传则回落全量注入）
         model: requestedModel, // 用户选的模型（未传则由 thinking 决定）
         thinking, // 深度思考开关
@@ -369,6 +391,15 @@ function registerAguiRoutes(app, deps) {
       console.log('[agui] threadId=%s runId=%s 消息=%d 裁剪后=%d 图片=%d 模型=%s', threadId, runId, meta.inputCount, meta.inputCount - droppedCount, meta.imageCount, meta.modelId)
 
       send({ type: 'RUN_STARTED', threadId, runId })
+      // 记忆可观测：把本轮注入结果回传客户，界面可显示「本轮引用 N 条记忆」。
+      // 不带正文，避免把用户隐私事实顺着 SSE 推给不该看的中间层；客户端可按 id 调管理 API 查看。
+      if (memoryContext.stats.total) {
+        send({
+          type: 'CUSTOM',
+          name: 'memory_context',
+          value: { injectedIds: memoryContext.injectedIds, stats: memoryContext.stats }
+        })
+      }
       // 不再下发 MESSAGES_SNAPSHOT：服务端无状态，历史以客户端 RunAgentInput.messages 为准。
       // 该事件语义是“整段消息列表替换”，只在服务端真的改写历史（如会话存储/压缩）时才发。
       // 起跑快照：同一个对象既下发也留给 finalState，两边从第一帧起就一致
@@ -642,7 +673,7 @@ function registerAguiRoutes(app, deps) {
         // 自动事实抽取：fire-and-forget，不阻塞响应。
         // 只在本轮正常结束时触发；interrupt/AbortError 的轮次信息不完整，不做抽取。
         if (!hasError && !closed && snapshot.length) {
-          scheduleAutoExtract(userId, snapshot)
+          scheduleAutoExtract(memoryUserId, snapshot)
         }
       } catch (err) {
         log.error('[threads] 会话落库失败', { threadId, runId, err: err.message })
