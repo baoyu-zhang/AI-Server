@@ -10,7 +10,7 @@
  * Webhook 同理，泄露的 key 若改通知地址就能把事件导走，等于开一条数据外带通道。
  */
 function registerCredentialRoutes(app, deps) {
-  const { requireAuth, createApiKey, listApiKeys, revokeApiKey, recordAudit, WEBHOOK_EVENTS, addWebhook, listWebhooks, deleteWebhook } = deps
+  const { requireAuth, createApiKey, listApiKeys, revokeApiKey, recordAudit, WEBHOOK_EVENTS, addWebhook, listWebhooks, deleteWebhook, listDeliveries } = deps
 
   // ============ API Key 管理 ============
   // 签发：响应里的 key 是完整明文，只此一次。前端要提示用户立刻保存。
@@ -74,6 +74,15 @@ function registerCredentialRoutes(app, deps) {
       return res.status(403).json({ error: 'API Key 不能管理 Webhook，请在网页登录后操作' })
     }
     res.json({ ok: true, data: listWebhooks(req.user.userId), events: WEBHOOK_EVENTS })
+  })
+
+  // 投递历史：接收方排查"为什么没收到回调"的依据。归属校验在 listDeliveries 内
+  // （webhook_id 必须属于当前用户，否则返回空数组而不是 404——不泄露他人 webhook 是否存在）
+  app.get('/api/webhooks/:id/deliveries', requireAuth, (req, res) => {
+    if (req.user.authType !== 'session') {
+      return res.status(403).json({ error: 'API Key 不能管理 Webhook，请在网页登录后操作' })
+    }
+    res.json({ ok: true, data: listDeliveries(req.user.userId, req.params.id, req.query.limit) })
   })
 
   // 删除

@@ -14,17 +14,33 @@
  *    变体写法（IPv4 映射 IPv6、十进制/八进制/十六进制整数、尾点域名、nip.io 类
  *    内网解析域名）逐个实测拦住。残留边界（DNS rebinding / 302 跳转）见
  *    looksLikePrivateHost 的注释——要根治得在投递层解析并钉住 IP，已列 P2。
- * 3. 投递 fire-and-forget + 5 秒超时：通知是"锦上添花"，绝不能拖慢对话主流程；
- *    失败只写审计不重试（要可靠投递得上消息队列，那是另一个量级的复杂度，明确不做）。
+ * 3. 投递异步化：fire-and-forget 起步，通知绝不能拖慢对话主流程。
+ * 4. 重试（v2 新增）：每次投递先落 webhook_deliveries 行（body/签名一次定型、重发同字节），
+ *    失败按 1min→5min→30min 退避（±20% 抖动防惊群）重试，最多 WEBHOOK_RETRY_MAX 次；
+ *    领取任务用 UPDATE 原子抢占（changes=1 才发），SQLite 单写者天然防并发重复投递。
+ *    状态存 SQLite 而不是内存定时器：进程重启后 pending/failed 行自动恢复继续重试。
+ *    将来 Phase 1 换 pg 多实例时，轮询 SQL 换 FOR UPDATE SKIP LOCKED 即可，表结构不动。
+ *    ⚠️ X-Delivery-Id 从 webhookId 改为 deliveryId（v2 行为变化）：同一投递的每次重试
+ *    都带同一个 deliveryId，接收方靠它做幂等去重——重试的语义是"重发同一条通知"。
  */
 const crypto = require('node:crypto')
 const net = require('node:net') // BlockList：用标准 CIDR 库判定内网网段，不再手写正则逐段比
 const db = require('./db')
+const { log } = require('./logger')
 const { recordAudit } = require('./audit')
 const { bus } = require('./event-bus')
 
 /** 支持的事件类型白名单：注册时就校验，防止拼错事件名后永远收不到通知还不自知 */
 const EVENTS = ['run.finished', 'approval.pending']
+
+// ===== 重试参数（环境变量可覆盖，测试脚本要能调小） =====
+const RETRY_MAX = Number(process.env.WEBHOOK_RETRY_MAX || 5) // 总尝试上限（含首次）
+const DELIVERY_TIMEOUT_MS = Number(process.env.WEBHOOK_DELIVERY_TIMEOUT_MS || 5000)
+const RETENTION_DAYS = Number(process.env.WEBHOOK_DELIVERY_RETENTION_DAYS || 30) // 投递记录保留天数
+// 退避序列：第 n 次失败后等多久重试。默认 1min→5min→30min，超出序列长度按最后一档
+const BACKOFF_STEPS_MS = String(process.env.WEBHOOK_RETRY_BACKOFF_STEPS_MS || '60000,300000,1800000')
+  .split(',').map(s => Number(s.trim())).filter(n => Number.isFinite(n) && n >= 0)
+const RETRY_POLL_INTERVAL_MS = Number(process.env.WEBHOOK_RETRY_POLL_INTERVAL_MS || 30000)
 
 // ============================================================================
 // 事件总线订阅：webhook 投递是「领域事件的消费者」，不再是业务代码的直接依赖
@@ -60,6 +76,28 @@ CREATE TABLE IF NOT EXISTS webhooks (
   disabled_at INTEGER                     -- 软禁用时间；NULL = 启用中
 );
 CREATE INDEX IF NOT EXISTS idx_webhooks_user ON webhooks(user_id);
+
+-- 投递记录：重试的状态机 + 接收方排查"为什么没收到回调"的依据。
+-- body/signature 一次定型：重试重发同一字节、同一签名——接收方按 X-Delivery-Id 幂等去重。
+-- 刻意不做 webhooks 的 FK/CASCADE：webhook 删除后投递历史要留着对账（user_id 冗余正是为此）；
+-- 引用已删 webhook 的投递由 attemptDelivery 标记终态（'webhook deleted'），不会死循环。
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+  delivery_id      TEXT PRIMARY KEY,      -- 每次投递一个 UUID，进 X-Delivery-Id 头
+  webhook_id       TEXT NOT NULL,         -- 不加 FK：见上，删除 webhook 不清历史
+  user_id          TEXT NOT NULL,         -- 冗余存：归属校验用
+  event            TEXT NOT NULL,
+  body             TEXT NOT NULL,         -- 定型的请求体 JSON（签名覆盖的就是这些字节）
+  signature        TEXT NOT NULL,         -- 对 body 的 HMAC-SHA256 hex，重试不重签
+  status           TEXT NOT NULL DEFAULT 'pending',  -- pending/sending/success/failed/exhausted
+  attempt          INTEGER NOT NULL DEFAULT 0,       -- 已尝试次数（1 起）
+  next_retry_at    INTEGER,               -- failed 时的下次重试时间戳；NULL = 不需要
+  last_status_code INTEGER,               -- 最后一次 HTTP 状态码（网络错误为 NULL）
+  last_detail      TEXT,                  -- 最后一次结果摘要（HTTP xxx / timeout / error）
+  created_at       INTEGER NOT NULL,
+  updated_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_deliveries_retry ON webhook_deliveries(status, next_retry_at);
+CREATE INDEX IF NOT EXISTS idx_deliveries_webhook ON webhook_deliveries(webhook_id, created_at);
 `)
 
 // 内网 / 回环 / 链路本地 / 保留网段黑名单。用 net.BlockList 而不是手写正则：
@@ -253,68 +291,176 @@ function deleteWebhook(userId, webhookId) {
 /**
  * 向某用户的 webhook 投递事件。
  * fire-and-forget：调用方不 await（用 .catch 兜住），通知挂了不影响主流程。
+ * v2：先把投递落 webhook_deliveries 行（body/签名一次定型），再异步 attemptDelivery；
+ * 失败进入退避重试，接收方按 X-Delivery-Id 幂等去重。
  * @param {string} userId 只投给这个用户注册的 webhook
  * @param {string} event 事件名（如 run.finished）
  * @param {object} payload 事件数据，JSON 序列化后既做请求体也做签名输入
  */
 function dispatchWebhook(userId, event, payload) {
   // 查出该用户订阅了这个事件且未禁用的所有 webhook
-  const rows = db.prepare('SELECT id, url, secret, events FROM webhooks WHERE user_id = ? AND disabled_at IS NULL').all(userId)
+  const rows = db.prepare('SELECT id, user_id, url, secret, events FROM webhooks WHERE user_id = ? AND disabled_at IS NULL').all(userId)
     .filter(row => { try { return JSON.parse(row.events).includes(event) } catch { return false } })
   for (const row of rows) {
-    // 投递本身异步执行：不等结果，失败只落审计。
-    // 末尾 .catch 必须挂：这是 void 触发的独立 Promise，里面任何异常（包括程序 bug 抛的
-    // ReferenceError）都不会有人接——Node 默认会因 unhandledRejection 直接退出整个进程。
-    // 这里实际踩过：deliver 里引用了没传进来的变量，通知一触发服务就整体崩溃。
-    void deliver(row.id, row.url, row.secret, event, payload, userId).catch(err => {
-      console.error('[webhook] 投递异常', { webhookId: row.id, err: err?.message })
-    })
+    try {
+      enqueueDelivery(row, event, payload)
+    } catch (err) {
+      // 这里实际踩过：投递链路里引用了没传进来的变量，通知一触发服务就整体崩溃——
+      // 任何异常都必须隔离在总线监听器内，绝不回传给 emit 方（对话收尾路径）
+      console.error('[webhook] 入队异常', { webhookId: row.id, err: err?.message })
+    }
   }
 }
 
 /**
- * 单次投递：5 秒超时，HMAC 签名头 + 事件名头，结果写审计（成功失败都留痕）。
- * @param {string} webhookId webhook 的 id（进 X-Delivery-Id 头，接收方可定位是哪条）
- * @param {string} url 接收地址
- * @param {string} secret HMAC 签名密钥
- * @param {string} event 事件名
- * @param {object} payload 事件数据
- * @param {string} userId 归属用户（审计记录用）
+ * 入队：body/签名在此一次定型（签名覆盖"实际发送的字节"），落 delivery 行后立刻尝试首次投递。
+ * 重试重发同一字节、同一签名——对收方而言每次重试都是"同一条通知"（X-Delivery-Id 相同）。
  */
-async function deliver(webhookId, url, secret, event, payload, userId) {
-  // body 先定死再签名：签名必须覆盖"实际发送的字节"，先发后签会出现体和签名不一致
+function enqueueDelivery(row, event, payload) {
   const body = JSON.stringify({ event, payload, timestamp: Date.now() })
-  const signature = crypto.createHmac('sha256', secret).update(body).digest('hex')
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 5000) // 5 秒拿不到响应就放弃
-  const startedAt = Date.now()
-  let ok = false
-  let detail = ''
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Event': event,                          // 接收方路由事件用
-        'X-Signature': `sha256=${signature}`,      // GitHub webhook 同款格式，接收方按此校验
-        'X-Delivery-Id': webhookId                 // 接收方排查"是哪条 webhook 发的"
-      },
-      body,
-      signal: controller.signal
-    })
-    ok = res.ok
-    detail = `HTTP ${res.status}`
-  } catch (err) {
-    detail = err?.name === 'AbortError' ? 'timeout(5s)' : (err?.message || 'network error')
-  } finally {
-    clearTimeout(timer) // 定时器必须清：不清会拖着事件循环不放，进程退不掉
-  }
-  recordAudit({
-    userId,
-    action: 'webhook.deliver',
-    target: url.slice(0, 120), // URL 截断：审计字段别被超长 URL 撑爆
-    detail: { event, ok, detail, ms: Date.now() - startedAt }
+  const signature = crypto.createHmac('sha256', row.secret).update(body).digest('hex')
+  const deliveryId = crypto.randomUUID()
+  const now = Date.now()
+  db.prepare(`INSERT INTO webhook_deliveries
+    (delivery_id, webhook_id, user_id, event, body, signature, status, attempt, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)`)
+    .run(deliveryId, row.id, row.user_id ?? row.userId, event, body, signature, now, now)
+  void attemptDelivery(deliveryId).catch(err => {
+    console.error('[webhook] 投递异常', { deliveryId, err: err?.message })
   })
+  return deliveryId
 }
 
-module.exports = { EVENTS, addWebhook, listWebhooks, deleteWebhook, dispatchWebhook }
+/** 退避延迟：第 n 次失败（attempt=n）后的等待毫秒数，±20% 抖动防同一秒全部重打 */
+function backoffDelayMs(attempt) {
+  const step = BACKOFF_STEPS_MS[Math.min(attempt - 1, BACKOFF_STEPS_MS.length - 1)] || 60000
+  return Math.round(step * (0.8 + Math.random() * 0.4)) // 0.8x ~ 1.2x
+}
+
+/**
+ * 单次投递尝试（含状态机流转）。
+ * 原子抢占：UPDATE ... WHERE status IN ('pending','failed') 只有 changes=1 的那个调用者
+ * 才真正发请求——首轮触发和重试循环可能同时捡起同一行，SQLite 单写者串行化保证只有一个赢。
+ */
+async function attemptDelivery(deliveryId) {
+  const claimed = db.prepare(`
+    UPDATE webhook_deliveries SET status = 'sending', attempt = attempt + 1, updated_at = ?
+    WHERE delivery_id = ? AND status IN ('pending', 'failed')
+  `).run(Date.now(), deliveryId)
+  if (!claimed.changes) return null // 已被别的调用者领走，或已是终态
+
+  const d = db.prepare('SELECT * FROM webhook_deliveries WHERE delivery_id = ?').get(deliveryId)
+  if (!d) return null
+  const hook = db.prepare('SELECT url FROM webhooks WHERE id = ?').get(d.webhook_id)
+  const url = hook?.url
+  const startedAt = Date.now()
+  let ok = false
+  let statusCode = null
+  let detail = ''
+  if (!url) {
+    // webhook 已被删除：引用行还在（user_id 冗余正是为此）——标记 exhausted，不再重试
+    detail = 'webhook deleted'
+  } else {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), DELIVERY_TIMEOUT_MS)
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Event': d.event,                       // 接收方路由事件用
+          'X-Signature': `sha256=${d.signature}`,   // GitHub webhook 同款格式，接收方按此校验
+          'X-Delivery-Id': deliveryId               // v2 起为 deliveryId：接收方幂等去重的依据
+        },
+        body: d.body, // 重发定型的同一字节，不重签
+        signal: controller.signal
+      })
+      ok = res.ok
+      statusCode = res.status
+      detail = `HTTP ${res.status}`
+    } catch (err) {
+      detail = err?.name === 'AbortError' ? `timeout(${DELIVERY_TIMEOUT_MS}ms)` : (err?.message || 'network error')
+    } finally {
+      clearTimeout(timer) // 定时器必须清：不清会拖着事件循环不放，进程退不掉
+    }
+  }
+
+  const done = ok || detail === 'webhook deleted'
+  if (done) {
+    db.prepare(`UPDATE webhook_deliveries
+      SET status = 'success', last_status_code = ?, last_detail = ?, next_retry_at = NULL, updated_at = ?
+      WHERE delivery_id = ?`).run(statusCode, detail, Date.now(), deliveryId)
+  } else if (d.attempt >= RETRY_MAX) {
+    db.prepare(`UPDATE webhook_deliveries
+      SET status = 'exhausted', last_status_code = ?, last_detail = ?, next_retry_at = NULL, updated_at = ?
+      WHERE delivery_id = ?`).run(statusCode, detail, Date.now(), deliveryId)
+    log.warn?.('[webhook] 重试次数用尽', { deliveryId, attempt: d.attempt, detail })
+  } else {
+    const waitMs = backoffDelayMs(d.attempt)
+    db.prepare(`UPDATE webhook_deliveries
+      SET status = 'failed', last_status_code = ?, last_detail = ?, next_retry_at = ?, updated_at = ?
+      WHERE delivery_id = ?`).run(statusCode, detail, Date.now() + waitMs, Date.now(), deliveryId)
+  }
+  recordAudit({
+    userId: d.user_id,
+    action: 'webhook.deliver',
+    target: (url || '').slice(0, 120),
+    detail: { event: d.event, deliveryId, attempt: d.attempt, ok, detail, ms: Date.now() - startedAt }
+  })
+  return { ok, detail }
+}
+
+/**
+ * 重试轮询：每 30 秒扫一遍到期的 failed 行（含进程重启前的遗留——状态在 SQLite，
+ * 重启不丢任务）。每轮顺手清理过期投递记录，表不会无限膨胀。
+ * 挂在 bootstrap.startBackgroundJobs()，listen 之后才启动。
+ */
+function startWebhookRetryLoop() {
+  const tick = () => {
+    try {
+      const now = Date.now()
+      const due = db.prepare(`
+        SELECT delivery_id FROM webhook_deliveries
+        WHERE status = 'failed' AND next_retry_at IS NOT NULL AND next_retry_at <= ?
+        LIMIT 20
+      `).all(now)
+      for (const row of due) {
+        void attemptDelivery(row.delivery_id).catch(err => {
+          console.error('[webhook] 重试异常', { deliveryId: row.delivery_id, err: err?.message })
+        })
+      }
+      if (due.length) log.info?.('[webhook] 本轮重试', { count: due.length })
+      // 保留期清理：终态行超过保留天数就删，表不膨胀
+      db.prepare('DELETE FROM webhook_deliveries WHERE created_at < ?').run(now - RETENTION_DAYS * 24 * 3600 * 1000)
+    } catch (err) {
+      console.error('[webhook] 重试轮询异常', err?.message)
+    }
+  }
+  tick() // 启动先跑一轮：把重启期间过期的任务立刻捡起来
+  const timer = setInterval(tick, RETRY_POLL_INTERVAL_MS)
+  timer.unref?.() // 不阻止进程自然退出
+  return timer
+}
+
+/**
+ * 某用户某 webhook 的投递历史（归属校验：webhook_id 必须属于该用户，否则空）。
+ * 接收方排查"为什么没收到回调"从猜变成查。
+ */
+function listDeliveries(userId, webhookId, limit = 20) {
+  const hook = db.prepare('SELECT id FROM webhooks WHERE id = ? AND user_id = ?').get(webhookId, userId)
+  if (!hook) return null // 不区分"不存在"和"不是你的"，与 threads 归属校验同口径
+  return db.prepare(`
+    SELECT delivery_id AS deliveryId, event, status, attempt,
+           last_status_code AS statusCode, last_detail AS detail,
+           next_retry_at AS nextRetryAt, created_at AS createdAt, updated_at AS updatedAt
+    FROM webhook_deliveries WHERE webhook_id = ?
+    ORDER BY created_at DESC LIMIT ?
+  `).all(webhookId, Math.min(Number(limit) || 20, 100))
+}
+
+module.exports = {
+  EVENTS, addWebhook, listWebhooks, deleteWebhook, dispatchWebhook,
+  startWebhookRetryLoop, listDeliveries,
+  // 以下导出仅供单测
+  attemptDelivery, enqueueDelivery, backoffDelayMs
+}

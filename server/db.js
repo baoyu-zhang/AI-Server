@@ -75,6 +75,24 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+-- ===== SSO 免登录（票据交换） =====
+-- 外部身份 → 本地用户的映射，放在租户库内（和 users 同库）：
+-- 同一个外部用户在不同租户里是不同的本地用户，身份跟着租户走。
+CREATE TABLE IF NOT EXISTS sso_identities (
+  issuer       TEXT NOT NULL,             -- 签发方标识（客户系统），对应 SSO_ISSUERS 里的 iss
+  external_id  TEXT NOT NULL,             -- 客户系统里的唯一用户 id（票据 payload.sub）
+  user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  display_name TEXT NOT NULL DEFAULT '',  -- 票据里的 name，仅展示用
+  created_at   INTEGER NOT NULL,
+  PRIMARY KEY (issuer, external_id)
+);
+-- 票据防重放：jti 用过即记录，撞主键 = 重放请求直接拒绝。
+-- 每次登录顺手清过期行，表不膨胀（票据 TTL 秒级，行数 ≈ 最近登录数）。
+CREATE TABLE IF NOT EXISTS sso_used_tickets (
+  jti TEXT PRIMARY KEY,
+  exp INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS threads (
   id         TEXT PRIMARY KEY,           -- 即 AG-UI 的 threadId
   user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

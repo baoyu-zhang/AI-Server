@@ -434,11 +434,26 @@ authRouter.post('/login', (req, res) => {
  * POST /api/auth/logout —— 登出。
  * 不要求已登录（token 无效也照样返回 ok），只是把出示的 session 行删掉，
  * 删完该 token 立即失效；API Key 不在 sessions 表，这里不处理。
+ *
+ * 单点登出（方向 B）：登出的用户若有 SSO 身份映射且签发方配置了 logoutUrl，
+ * 反通道通知客户门户清掉它自己的登录态（fire-and-forget，失败不影响本地登出）。
+ * 惰性 require：sso.js 顶部依赖本模块，顶层 require 会形成循环加载
+ * （auth 加载中拿到的 sso 导出是未初始化的部分），运行时取则两边都已就绪。
  */
 authRouter.post('/logout', (req, res) => {
   const header = req.headers.authorization || ''
   const token = header.startsWith('Bearer ') ? header.slice(7) : ''
-  if (token) revokeSession(token)
+  if (token) {
+    const row = db.prepare('SELECT user_id FROM sessions WHERE token = ?').get(token)
+    revokeSession(token)
+    if (row) {
+      try {
+        void require('./sso').notifyBackChannelLogout(row.user_id)
+      } catch (err) {
+        log.warn('[auth] SSO 登出通知调度失败（不影响本地登出）', { error: err?.message || String(err) })
+      }
+    }
+  }
   res.json({ ok: true })
 })
 

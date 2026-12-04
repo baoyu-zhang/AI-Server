@@ -17,7 +17,8 @@
     "bundle:offline": "bash scripts/build-offline-bundle.sh",
     "license:generate": "node scripts/gen-license.mjs",
     "demo:mcp": "node demo/mcp-integration/oa-mcp-server.cjs",
-    "demo:mcp:verify": "node demo/mcp-integration/verify-client.cjs"
+    "demo:mcp:verify": "node demo/mcp-integration/verify-client.cjs",
+    "demo:customer": "node demo/customer-system/server.cjs"
   },
   "dependencies": {
     "docx": "^9.16.2"

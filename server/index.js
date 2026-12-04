@@ -4,6 +4,7 @@ const { log, httpLog } = require('./logger')
 require('dotenv').config() // 加载 .env 中的环境变量（DEEPSEEK_API_KEY）
 const express = require('express')
 const { authRouter, requireAuth } = require('./auth')
+const { ssoRouter } = require('./sso')
 const { licenseGate } = require('./license')
 const { resolveTenant } = require('./tenant-resolve')
 const { assertProductionConfig, attachSecurity } = require('./security')
@@ -55,6 +56,9 @@ registerPublicRoutes(app)
 // 许可闸门只拦「新登录 / 新注册」，且仅在 LICENSE_ENFORCE=1 时生效
 app.use('/api/auth', licenseGate)
 app.use('/api/auth', authRouter)
+// SSO 免登录票据交换（/api/auth/sso）：同样在 licenseGate 闸门之后——
+// 票据换 session 本质上是"新登录"，LICENSE_ENFORCE=1 时必须一并拦住
+app.use('/api/auth', ssoRouter)
 
 app.use(requireAuth)
 registerProtectedRoutes(app, { aguiRateLimit, compatRateLimit })

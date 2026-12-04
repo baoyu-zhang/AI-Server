@@ -23,7 +23,7 @@ const { recordAudit } = require('../audit')
 const db = require('../db')
 const { setUserQuota } = require('../quota')
 const { createApiKey, listApiKeys, revokeApiKey } = require('../api-keys')
-const { EVENTS: WEBHOOK_EVENTS, addWebhook, listWebhooks, deleteWebhook } = require('../webhook-store')
+const { EVENTS: WEBHOOK_EVENTS, addWebhook, listWebhooks, deleteWebhook, listDeliveries } = require('../webhook-store')
 
 function registerProtectedRoutes(app, deps) {
   const { aguiRateLimit, compatRateLimit } = deps
@@ -37,7 +37,7 @@ function registerProtectedRoutes(app, deps) {
   registerDocumentRoutes(app)
   registerCredentialRoutes(app, {
     requireAuth, createApiKey, listApiKeys, revokeApiKey, recordAudit,
-    WEBHOOK_EVENTS, addWebhook, listWebhooks, deleteWebhook
+    WEBHOOK_EVENTS, addWebhook, listWebhooks, deleteWebhook, listDeliveries
   })
   registerCompatRoutes(app, { compatRateLimit, tenantAllowedModels, requireAuth })
   registerMiscRoutes(app, { requireAuth, requireAdmin, db, setUserQuota, recordAudit, tenantAllowedModels })

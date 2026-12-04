@@ -18,6 +18,7 @@ const { printConfigCheck } = require('./config-check')
 const { startAutoBackup } = require('./backup')
 const { initMcp, listMcpServers } = require('./mcp-client')
 const { pruneImages } = require('./image-store')
+const { startWebhookRetryLoop } = require('./webhook-store')
 
 /** 向量索引初始化：失败不阻断启动，检索会降级成关键词/按重要性选取 */
 function initStores() {
@@ -81,6 +82,14 @@ function startBackgroundJobs() {
     if (removed) log.info('[image] 已清理过期聊天图片', { removed })
   } catch (err) {
     log.error('[image] 清理过期图片失败', { error: err?.message })
+  }
+  // Webhook 重试轮询：先手动跑一轮捡起重启期间到期的任务，之后每 30s 一轮。
+  // 状态在 SQLite：进程重启不丢任务，这是选轮询而不是内存定时器的理由。
+  try {
+    startWebhookRetryLoop()
+    log.info('[webhook] 重试轮询已启动')
+  } catch (err) {
+    log.error('[webhook] 重试轮询启动失败', { error: err?.message })
   }
 }
 
