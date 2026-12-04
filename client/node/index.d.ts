@@ -67,6 +67,8 @@ export function createAiClient(config?: AiClientConfig): {
   health(): Promise<any>
   me(): Promise<any>
   models(): Promise<any>
+  /** 用量与配额自查（API Key 可用）：detail / summary / quota / tenantQuota */
+  usage(options?: { limit?: number; auth?: AuthConfig }): Promise<any>
   uploadDocs(files: Array<{ filename?: string; content?: any; blob?: any; type?: string }>, options?: { sessionId?: string }): Promise<any>
   createApiKey(name: string, options?: { auth?: AuthConfig }): Promise<any>
   listApiKeys(options?: { auth?: AuthConfig }): Promise<any>
@@ -83,8 +85,10 @@ export function createAiClient(config?: AiClientConfig): {
     handle(rawBody: any, signature: string, options?: any): WebhookEvent
     expressHandler(onEvent: (event: WebhookEvent) => void | Promise<void>, options?: { secret?: string }): (req: any, res: any) => Promise<any>
     register(options: { url: string; events?: string[]; sessionToken?: string; auth?: AuthConfig }): Promise<any>
-    list(auth?: AuthConfig): Promise<any>
-    deliveries(webhookId: string, options?: { limit?: number; auth?: AuthConfig }): Promise<any>
+    /** 查询需要 session 凭证；传 sessionToken 或让 auth.mode=session/ssoTicket */
+    list(options?: { sessionToken?: string; auth?: AuthConfig }): Promise<any>
+    /** 投递记录对账；查询需要 session 凭证 */
+    deliveries(webhookId: string, options?: { limit?: number; sessionToken?: string; auth?: AuthConfig }): Promise<any>
   }
   mcp: {
     configObject(options?: any): Record<string, any>

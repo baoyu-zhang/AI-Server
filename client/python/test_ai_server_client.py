@@ -65,6 +65,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "version": 1, "data": []})
         if path == "/api/unauthorized":
             return self._json(401, {"error": {"message": "未登录", "code": "UNAUTHORIZED"}})
+        if path == "/api/usage":
+            query = urlparse(self.path).query
+            return self._json(200, {
+                "ok": True,
+                "detail": [{"model": "deepseek-chat", "inputTokens": 10, "outputTokens": 20}],
+                "summary": {"totalTokens": 30, "costCNY": 0.01},
+                "quota": {"used": 30, "limit": 1000, "remaining": 970},
+                "tenantQuota": {"used": 300, "limit": 5000, "remaining": 4700},
+                "limit": query.split("limit=")[1] if "limit=" in query else None,
+            })
+        if path == "/api/webhooks":
+            return self._json(200, {"ok": True, "data": [{"id": "wh1", "url": "https://oa.example.com/hooks"}]})
+        if path == "/api/webhooks/wh1/deliveries":
+            return self._json(200, {"ok": True, "data": []})
         return self._json(404, {"error": {"message": "not found"}})
 
     def do_POST(self):
@@ -191,6 +205,26 @@ class TestAiClient(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "SESSION_REQUIRED")
         result = c.webhook_register("https://oa.example.com/hooks", session_token="session-token")
         self.assertEqual(result["secret"], "whsec")
+        self.assertEqual(LAST_HEADERS["Authorization"], "Bearer session-token")
+
+    def test_usage_self_check(self):
+        c = self.client()
+        r = c.usage(limit=5)
+        self.assertEqual(r["summary"]["totalTokens"], 30)
+        self.assertEqual(r["quota"]["remaining"], 970)
+        self.assertEqual(r["limit"], "5")
+        self.assertEqual(LAST_HEADERS["Authorization"], "Bearer sk-test")
+
+    def test_webhook_query_requires_session(self):
+        c = self.client()
+        with self.assertRaises(AiClientError) as ctx:
+            c.webhook_list()
+        self.assertEqual(ctx.exception.code, "SESSION_REQUIRED")
+        with self.assertRaises(AiClientError):
+            c.webhook_deliveries("wh1")
+        self.assertEqual(c.webhook_list(session_token="session-token")["ok"], True)
+        self.assertEqual(LAST_HEADERS["Authorization"], "Bearer session-token")
+        self.assertEqual(c.webhook_deliveries("wh1", limit=3, session_token="session-token")["data"], [])
         self.assertEqual(LAST_HEADERS["Authorization"], "Bearer session-token")
 
     def test_memory_api_and_event(self):

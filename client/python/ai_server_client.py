@@ -66,12 +66,13 @@ class AiClient:
     def _url(self, path: str) -> str:
         return self.base_url + (path if path.startswith("/") else "/" + path)
 
-    def _headers(self, auth: bool = True) -> Dict[str, str]:
+    def _headers(self, auth: bool = True, token: Optional[str] = None) -> Dict[str, str]:
         headers = {"X-Request-Id": str(uuid.uuid4())}
         if auth:
-            token = self.api_key or self.session_token
-            if token:
-                headers["Authorization"] = "Bearer " + token
+            # token 显式传入时优先（Webhook 管理强制 session，不能让 api_key 抢先）
+            bearer = token or self.api_key or self.session_token
+            if bearer:
+                headers["Authorization"] = "Bearer " + bearer
         if self.tenant_id:
             headers["X-Tenant-Id"] = self.tenant_id
         return headers
@@ -86,9 +87,9 @@ class AiClient:
             return {"message": payload.decode("utf-8", "replace")}
 
     def _request(self, path: str, method: str = "GET", body: Optional[Dict[str, Any]] = None,
-                 auth: bool = True) -> Dict[str, Any]:
+                 auth: bool = True, token: Optional[str] = None) -> Dict[str, Any]:
         data = json.dumps(body).encode("utf-8") if body is not None else None
-        headers = self._headers(auth)
+        headers = self._headers(auth, token)
         if data is not None:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(self._url(path), data=data, headers=headers, method=method)
@@ -126,6 +127,11 @@ class AiClient:
 
     def models(self) -> Dict[str, Any]:
         return self._request("/api/models")
+
+    def usage(self, limit: Optional[int] = None) -> Dict[str, Any]:
+        """用量与配额自查：服务端 /api/usage 接受 API Key，返回 detail/summary/quota/tenantQuota。"""
+        path = "/api/usage" + (f"?limit={int(limit)}" if limit and int(limit) > 0 else "")
+        return self._request(path)
 
     def mcp_check(self) -> Dict[str, Any]:
         return self._request("/api/mcp")
@@ -406,6 +412,21 @@ class AiClient:
         )
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             return self._decode(resp.read())
+
+    def _webhook_session(self, session_token: Optional[str] = None) -> str:
+        token = session_token or self.session_token
+        if not token:
+            raise AiClientError("查询 Webhook 需要 session token，API Key 无权限", 403, "SESSION_REQUIRED")
+        return token
+
+    def webhook_list(self, session_token: Optional[str] = None) -> Dict[str, Any]:
+        return self._request("/api/webhooks", token=self._webhook_session(session_token))
+
+    def webhook_deliveries(self, webhook_id: str, limit: int = 20,
+                           session_token: Optional[str] = None) -> Dict[str, Any]:
+        """投递记录对账：webhook_id 必须属于当前用户；传 limit 控制条数。"""
+        path = "/api/webhooks/" + urllib.parse.quote(str(webhook_id), safe="") + f"/deliveries?limit={int(limit) or 20}"
+        return self._request(path, token=self._webhook_session(session_token))
 
     def sso_ticket(self, sub: str, name: str = "", ttl: int = 120,
                    iss: Optional[str] = None, secret: Optional[str] = None) -> str:

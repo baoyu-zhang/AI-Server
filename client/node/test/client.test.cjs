@@ -49,6 +49,16 @@ test.before(async () => {
     if (req.method === 'GET' && url.pathname === '/api/models') {
       return json(res, 200, { ok: true, data: [{ id: 'deepseek-chat' }] })
     }
+    if (req.method === 'GET' && url.pathname === '/api/usage') {
+      return json(res, 200, {
+        ok: true,
+        detail: [{ model: 'deepseek-chat', inputTokens: 10, outputTokens: 20 }],
+        summary: { totalTokens: 30, costCNY: 0.01 },
+        quota: { used: 30, limit: 1000, remaining: 970 },
+        tenantQuota: { used: 300, limit: 5000, remaining: 4700 },
+        limit: url.searchParams.get('limit')
+      })
+    }
     if (req.method === 'GET' && url.pathname === '/api/mcp') {
       return json(res, 200, { ok: true, servers: [], tools: [] })
     }
@@ -107,6 +117,9 @@ test.before(async () => {
     }
     if (req.method === 'POST' && url.pathname === '/api/auth/sso/logout') {
       return json(res, 200, { ok: true, revoked: 1 })
+    }
+    if (req.method === 'GET' && url.pathname === '/api/webhooks') {
+      return json(res, 200, { ok: true, data: [{ id: 'wh1', url: 'https://oa.example.com/hooks' }] })
     }
     if (req.method === 'POST' && url.pathname === '/api/webhooks') {
       return json(res, 200, { ok: true, id: 'wh1', secret: 'whsec' })
@@ -258,6 +271,38 @@ test('client.memory 覆盖 list/add/update/remove/stats/history/export', async (
   assert.equal((await c.memory.history()).ok, true)
   assert.equal((await c.memory.export()).version, 1)
   assert.equal((await c.memory.reindex()).ok, true)
+})
+
+test('用量自查：API Key 可用，limit 透传', async () => {
+  const c = client()
+  const r = await c.usage({ limit: 5 })
+  assert.equal(r.summary.totalTokens, 30)
+  assert.equal(r.quota.remaining, 970)
+  assert.equal(r.limit, '5')
+  assert.equal(lastHeaders.authorization, 'Bearer sk-test-123')
+  assert.equal((await c.usage()).limit, null)
+})
+
+test('Webhook 查询必须有 session：API Key 直接给出明确错误，传 sessionToken 可用', async () => {
+  const c = client()
+  await assert.rejects(
+    () => c.webhook.list(),
+    err => err instanceof AiClientError && err.code === 'SESSION_REQUIRED'
+  )
+  await assert.rejects(
+    () => c.webhook.deliveries('wh1'),
+    err => err instanceof AiClientError && err.code === 'SESSION_REQUIRED'
+  )
+  const list = await c.webhook.list({ sessionToken: 'session-token' })
+  assert.equal(list.ok, true)
+  assert.equal(lastHeaders.authorization, 'Bearer session-token')
+  const d = await c.webhook.deliveries('wh1', { sessionToken: 'session-token', limit: 3 })
+  assert.deepEqual(d.data, [])
+  assert.equal(lastHeaders.authorization, 'Bearer session-token')
+  // session 模式下用客户端自带凭证即可
+  const c2 = client({ auth: { mode: 'session', credential: 'session-token' } })
+  assert.equal((await c2.webhook.deliveries('wh1')).ok, true)
+  assert.equal(lastHeaders.authorization, 'Bearer session-token')
 })
 
 test('API Key 不能注册 Webhook，必须显式传 session 凭证', async () => {

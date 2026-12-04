@@ -52,6 +52,13 @@ function createAiClient(config = {}) {
     return http.request('/api/models', { auth, retry: false })
   }
 
+  /** 用量与配额自查：后端 /api/usage 接受 API Key（requireAuth 两种凭证都放行），返回 detail/summary/quota/tenantQuota */
+  async function usage(options = {}) {
+    const limit = Number(options.limit)
+    const query = Number.isInteger(limit) && limit > 0 ? `?limit=${limit}` : ''
+    return http.request(`/api/usage${query}`, { auth: options.auth || auth, retry: false })
+  }
+
   async function uploadDocs(files, options = {}) {
     if (typeof FormData === 'undefined') {
       throw new AiClientError('上传文档需要 Node 18+ 的内置 FormData', { code: 'NO_FORMDATA' })
@@ -79,6 +86,7 @@ function createAiClient(config = {}) {
     health,
     me,
     models,
+    usage,
     uploadDocs,
     sso,
     webhook,

@@ -38,6 +38,22 @@ for await (const event of client.chat({ messages: [{ role: 'user', content: '你
 
 切换到 AG-UI 只改 `transport: 'agui'`，业务代码不变；审批事件统一为 `type: 'approval'`。
 
+### 客户自助查询（用量 / 回调对账）
+
+```js
+const { detail, summary, quota, tenantQuota } = await client.usage({ limit: 20 })
+const hooks = await client.webhook.list({ sessionToken })            // 查询也要 session，API Key 不行
+const rows = await client.webhook.deliveries('wh1', { limit: 20, sessionToken })
+```
+
+```python
+usage = client.usage(limit=20)
+hooks = client.webhook_list(session_token=session_token)
+rows = client.webhook_deliveries("wh1", limit=20, session_token=session_token)
+```
+
+`usage` 走 API Key 即可（服务端 `/api/usage` 两种凭证都接受），一次返回个人明细、汇总、配额进度和租户配额；`webhook.list/deliveries` 与注册一样**强制 session**，传错凭证时 SDK 直接给 `SESSION_REQUIRED`，不会发出一个注定 401 的请求。`deliveries` 里的 `X-Delivery-Id` 可用于接收方幂等去重。
+
 自检：
 
 ```bash

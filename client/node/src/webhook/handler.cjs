@@ -96,14 +96,34 @@ function createWebhookApi(http, config) {
     })
   }
 
-  async function list(auth) {
+  /**
+   * Webhook 查询必须带 session 凭证（服务端按 authType 拒绝 API Key）。
+   * 以前 list/deliveries 默认 auth=undefined，请求不带 Authorization → 必然 401；
+   * 现在和 register 同口径：显式 sessionToken / session 或 ssoTicket 模式的 auth 都可用，
+   * 其余模式直接给出清晰错误，而不是让服务端回一句含糊的 403。
+   */
+  function queryAuth(options = {}) {
+    if (options.auth) return options.auth
+    if (options.sessionToken) return sessionAuth(options.sessionToken)
+    const mode = config.auth?.mode
+    if (mode === 'session' || mode === 'ssoTicket') return config.auth
+    throw new AiClientError('查询 Webhook 需要 session 凭证（API Key 无权限），请传 sessionToken 或把 auth.mode 设为 session', {
+      code: 'SESSION_REQUIRED',
+      status: 403
+    })
+  }
+
+  async function list(options = {}) {
+    const auth = queryAuth(typeof options === 'function' || options?.getHeader ? { auth: options } : options)
     return http.request('/api/webhooks', { method: 'GET', auth, retry: false })
   }
 
   async function deliveries(webhookId, options = {}) {
-    return http.request(`/api/webhooks/${encodeURIComponent(webhookId)}/deliveries?limit=${Number(options.limit) || 20}`, {
+    const auth = queryAuth(options)
+    const limit = Number(options.limit) || 20
+    return http.request(`/api/webhooks/${encodeURIComponent(webhookId)}/deliveries?limit=${limit}`, {
       method: 'GET',
-      auth: options.auth,
+      auth,
       retry: false
     })
   }
