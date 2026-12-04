@@ -1,0 +1,11 @@
+[
+  {
+    "name": "demo-oa",
+    "transport": "http",
+    "url": "http://127.0.0.1:3100/mcp",
+    "headers": { "Authorization": "Bearer demo-token" },
+    "enabled": true,
+    "requireApproval": "auto",
+    "allowTools": ["queryEmployee", "createTicket"]
+  }
+]

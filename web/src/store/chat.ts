@@ -71,11 +71,14 @@ export interface ChatMessage {
   // 对应引擎消息数组里的下标，用于关联只属于界面的附属状态
   engineIndex?: number
   role: 'user' | 'assistant'
+  // 有序内容块：渲染层按顺序分发（PartRenderer），不再是「一条 markdown 字符串」。
+  // image 的 width/height/alt 是可选的渲染元数据——有尺寸才算得出占位框（防 CLS），
+  // 没有就退化成固定最小高度的骨架，不能靠 URL 猜比例。
   content: Array<
     | { type: 'markdown'; data: string }
     | { type: 'text'; data: string }
     | { type: 'thinking'; data: { text: string; title?: string } }
-    | { type: 'image'; data: string }
+    | { type: 'image'; data: string; alt?: string; width?: number; height?: number }
   >
   status?: 'streaming' | 'complete' | 'error'
   reasonContent?: string // Agent思考过程文本

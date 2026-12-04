@@ -296,12 +296,78 @@ async function recordScore(candidateId, result = {}, userId) {
   return record
 }
 
+/**
+ * 记录一次面试（安排或面后评价），追加式、不覆盖。
+ *
+ * 为什么单独一张追加表而不是五个字段平铺在候选人上：真实招聘里一个人可能
+ * 初面→复面→加面，平铺字段只能记住最后一次；而 HR 复盘最常问的恰恰是
+ * "上一轮谁面的、当时怎么说的"。和 scoreHistory 同一个思路：当前值给列表用，
+ * 历史给回溯用。
+ *
+ * 不改状态：状态变更有对外副作用（约面/淘汰通知），必须走审批工具。
+ * 这里只记事实，模型不能借"记面试"顺手把人推成"已面试"——曾经踩过评分后
+ * 自动改状态的坑，两件事必须在代码层面分开。
+ *
+ * @param {string} candidateId
+ * @param {{at?: string, interviewer?: string, channel?: string,
+ *          outcome?: string, note?: string}} info
+ * @param {string} [userId]
+ * @returns {Promise<{ok: boolean, record?: object, entry?: object, error?: string}>}
+ */
+const INTERVIEW_HISTORY_LIMIT = 20
+
+async function recordInterview(candidateId, info = {}, userId) {
+  const id = String(candidateId || '').trim()
+  if (!id) return { ok: false, error: '缺少 candidateId' }
+  const clean = key => String(info?.[key] ?? '').trim()
+  const note = clean('note').slice(0, 2000)
+  const at = clean('at')
+  const interviewer = clean('interviewer').slice(0, 80)
+  const channel = clean('channel').slice(0, 80)
+  const outcome = clean('outcome').slice(0, 40)
+  if (!at && !interviewer && !channel && !outcome && !note) {
+    return { ok: false, error: '面试信息为空，至少填写时间、面试官、形式、结论或评价中的一项' }
+  }
+  const all = await loadAll()
+  const record = all.find(item =>
+    item.candidateId === id && (!userId || !item.userId || item.userId === userId)
+  )
+  // 与 updateCandidateStatus 一致：不允许凭空编一个 id 就往表里塞记录
+  if (!record) return { ok: false, error: `候选人「${id}」不存在，请先上传该候选人的简历` }
+  if (userId && !record.userId) record.userId = userId // 无主旧记录顺带收养
+
+  // at 是 HR 随口写的自然语言（"下周三下午三点"、"12-05 14:00"），不强求格式：
+  // 能解析就留一个时间戳给排序用，解析不了原样保留文本，绝不丢信息。
+  const parsed = at ? Date.parse(at) : NaN
+  const entry = {
+    at,
+    atMs: Number.isFinite(parsed) ? parsed : null,
+    interviewer,
+    channel,
+    outcome,
+    note,
+    recordedAt: Date.now(),
+    source: 'chat'
+  }
+  if (!Array.isArray(record.interviewHistory)) record.interviewHistory = []
+  record.interviewHistory.push(entry)
+  if (record.interviewHistory.length > INTERVIEW_HISTORY_LIMIT) {
+    record.interviewHistory = record.interviewHistory.slice(-INTERVIEW_HISTORY_LIMIT)
+  }
+  record.lastInterview = entry
+  record.updatedAt = Date.now()
+  await persist()
+  return { ok: true, record, entry }
+}
+
 module.exports = {
   CANDIDATE_STATUS,
   SCORE_HISTORY_LIMIT,
+  INTERVIEW_HISTORY_LIMIT,
   listCandidates,
   getCandidate,
   upsertCandidate,
   updateCandidateStatus,
-  recordScore
+  recordScore,
+  recordInterview
 }

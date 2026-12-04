@@ -308,6 +308,12 @@ function registerAguiRoutes(app, deps) {
         // 期间一个事件都不发的话，前端只剩"执行中"圆点在转，体感就是卡死
         onToolProgress: ({ toolCallId, message }) => {
           send({ type: 'CUSTOM', name: 'tool_progress', value: { toolCallId, message } })
+        },
+        // 生图旁路：工具把图片落盘换成本地签名 URL 后推过来，这里发 CUSTOM 事件给前端。
+        // 为什么不走工具结果：工具结果只回填给模型当文本、前端显示成卡片，用户看不到图；
+        // 走 CUSTOM 才能把 image part 写进当前 AI 消息的 content，由 PartRenderer 渲染。
+        onImagePart: ({ url, alt, fileId }) => {
+          send({ type: 'CUSTOM', name: 'image_part', value: { url, alt, fileId } })
         }
       })
       const approvalTools = createApprovalTools()

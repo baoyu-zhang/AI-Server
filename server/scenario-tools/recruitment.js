@@ -32,6 +32,7 @@ const {
   CANDIDATE_STATUS,
   listCandidates: listCandidateRecords,
   recordScore,
+  recordInterview: saveInterview,
   upsertCandidate,
   updateCandidateStatus
 } = require('../candidates-store')
@@ -39,6 +40,86 @@ const {
 // 横向对比一次最多 4 人：再多的列在屏幕上要横向滚动，证据文字会被挤成竖条，反而看不清。
 // 前端与后端共用这个上限（接口在响应里回传 limit），避免两边各写一份数字悄悄漂移。
 const COMPARE_LIMIT = 4
+// 导出不分页，但要给一个上限：一次导出几万行既没意义也会把内存打满。
+const EXPORT_LIMIT = 1000
+
+/**
+ * CSV 单元格转义。两个坑都要防：
+ *  ① 文本里的逗号/引号/换行会破坏列结构，必须双引号包裹并把 " 写成 ""；
+ *  ② CSV 注入：单元格以 = + - @ 开头时，Excel/WPS 会把它当公式执行。
+ *     面试评价是 HR 自由输入的文本，导出后发给用人部门，这里前缀单引号强制当文本。
+ */
+function csvCell(value) {
+  let text = value === null || value === undefined ? '' : String(value)
+  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+}
+
+/**
+ * 候选人行的公共构造 + 筛选：列表、岗位榜单、CSV 导出三处必须同口径。
+ * 之前筛选逻辑只写在 /api/candidates 里，导出若复制一份迟早会漂移
+ * （比如导出忘了排除未评分的人，或漏了 userId 隔离）。
+ *
+ * @returns {Promise<{rows: Array, error?: string}>}
+ */
+async function collectCandidateRows(userId, query = {}, options = {}) {
+  const [resumes, records] = await Promise.all([
+    getCandidates(userId),
+    listCandidateRecords({ userId })
+  ])
+  const byId = new Map(records.map(item => [item.candidateId, item]))
+  let data = resumes.map(resume => {
+    const record = byId.get(resume.key)
+    return {
+      candidateId: resume.key,
+      name: record?.name || String(resume.fileName || resume.key).replace(/\.[^.]+$/, ''),
+      jobId: record?.jobId || resume.jobId || '',
+      status: record?.status || '待登记',
+      lastScore: record?.lastScore ?? null,
+      lastVerdict: record?.lastVerdict || '',
+      hasDetail: Array.isArray(record?.lastDimensions) && record.lastDimensions.length > 0,
+      fileName: resume.fileName,
+      chunkCount: resume.chunkCount,
+      updatedAt: record?.updatedAt || resume.createdAt,
+      // 面试信息默认只带"有没有 + 最近一条"，展开区够用；完整历史留给导出/对比按需取
+      interviewCount: Array.isArray(record?.interviewHistory) ? record.interviewHistory.length : 0,
+      lastInterview: record?.lastInterview || null,
+      // 榜单表格要画四维小条，用 withDimensions=1 显式按需打开，列表接口默认不背这个体积
+      ...(options.withDimensions
+        ? { dimensions: (Array.isArray(record?.lastDimensions) ? record.lastDimensions : [])
+            .map(d => ({ label: d.label, points: d.points, weight: d.weight })) }
+        : {}),
+      // 导出时才需要的完整字段：评分时间、门槛结论、面试历史
+      ...(options.forExport
+        ? {
+            scoredAt: record?.scoredAt || null,
+            lastGate: record?.lastGate || null,
+            interviewHistory: Array.isArray(record?.interviewHistory) ? record.interviewHistory : []
+          }
+        : {})
+    }
+  })
+
+  const { jobId, status, minScore, maxScore } = query
+  if (jobId) data = data.filter(item => item.jobId === jobId)
+  if (status) data = data.filter(item => item.status === status)
+  const low = parseScoreBound(minScore)
+  const high = parseScoreBound(maxScore)
+  if (low !== null && high !== null && low > high) {
+    return { rows: [], error: '最低分不能高于最高分' }
+  }
+  if (low !== null || high !== null) {
+    data = data.filter(item => {
+      const score = item.lastScore
+      if (typeof score !== 'number' || !Number.isFinite(score)) return false
+      return (low === null || score >= low) && (high === null || score <= high)
+    })
+  }
+  if (query.unscored === '1') {
+    data = data.filter(item => typeof item.lastScore !== 'number' || !Number.isFinite(item.lastScore))
+  }
+  return { rows: data }
+}
 
 /**
  * 解析分数区间边界。空串、null、非数字一律按"不限"处理。

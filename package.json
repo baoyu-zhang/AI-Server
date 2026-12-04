@@ -15,6 +15,11 @@
     "setup": "node scripts/setup.mjs",
     "model:prefetch": "node scripts/prefetch-model.mjs",
     "bundle:offline": "bash scripts/build-offline-bundle.sh",
-    "license:generate": "node scripts/gen-license.mjs"
+    "license:generate": "node scripts/gen-license.mjs",
+    "demo:mcp": "node demo/mcp-integration/oa-mcp-server.cjs",
+    "demo:mcp:verify": "node demo/mcp-integration/verify-client.cjs"
+  },
+  "dependencies": {
+    "docx": "^9.16.2"
   }
 }

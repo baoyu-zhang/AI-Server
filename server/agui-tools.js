@@ -16,6 +16,7 @@
 const { tool, jsonSchema } = require('ai')
 const { z } = require('zod')
 const { searchVector } = require('./rag-vector')
+const { generateImage } = require('./image-gen')
 const { searchSessionFiles, getSessionFiles, deleteSessionFile } = require('./session-files')
 const { weatherReport } = require('./weather')
 const { getMemory, deleteMemory, forgetMemory, listMemories } = require('./memory-store')
@@ -199,6 +200,44 @@ function createTools(sessionId, userId, hooks = {}) {
         return weatherReport(city, days, {
           onStage: text => toolCallId && hooks.onToolProgress?.({ toolCallId, message: text })
         })
+      }
+    }),
+
+    // ---- 外网生图：模型说"画一张图"时调用，产出的图片走 CUSTOM 事件进正文 ----
+    // 为什么图片不走工具返回值：工具结果只回填给模型当文本、前端显示成工具卡片，
+    // 用户看不到真正的图。所以落盘拿签名 URL 后，用 onImagePart 旁路推一条
+    // CUSTOM image_part 给前端，由 eventBus 写进当前 AI 消息的 content，PartRenderer 渲染。
+    // 工具返回值仍给模型一句可读文本，让它能接着说"图已经画好了"。
+    generate_image: tool({
+      description: `根据用户描述生成一张图片。用户明确要求"画一张图""生成图片""配一张插图"时调用。
+            调用后图片会直接显示在回答里，你只需用一句话说明画了什么，不要把图片 URL 写到正文里。`,
+      inputSchema: z.object({
+        prompt: z.string().min(2).max(500).describe('画面描述，越具体越好，如"一只戴墨镜的橘猫坐在沙滩上，夕阳，卡通风格"'),
+        size: z.enum(['1024x1024', '1024x1792', '1792x1024']).optional().describe('图片尺寸，默认 1024x1024；竖图用 1024x1792，横图用 1792x1024')
+      }),
+      async execute({ prompt, size }, execCtx) {
+        const toolCallId = typeof execCtx?.toolCallId === 'string' ? execCtx.toolCallId : undefined
+        try {
+          const result = await generateImage({
+            prompt,
+            userId,
+            size,
+            onStage: text => toolCallId && hooks.onToolProgress?.({ toolCallId, message: text })
+          })
+          // 旁路推图：服务端 agui.js 把 onImagePart 接到 CUSTOM 事件。
+          // 不传 width/height：生图接口只在 image_size 里给了尺寸字符串，未必等于实际像素，
+          // 猜错反而会让 aspect-ratio 占位框和真图不符、产生 CLS；渲染层有 min-height 兜底。
+          hooks.onImagePart?.({
+            url: result.url,
+            alt: prompt,
+            fileId: result.fileId
+          })
+          return `已生成图片并显示在回答中（模型 ${result.model}）。请用一句话向用户说明画面内容，不要重复提示词，也不要编造图片地址。`
+        } catch (err) {
+          // 返回错误文本而不是抛异常：抛异常会让这一轮对话直接失败，
+          // 返回文本模型能读到并自己给用户解释（例如告诉你 key 没配）。
+          return `生图失败：${err?.message || String(err)}。请如实告知用户生图不可用，不要编造图片。`
+        }
       }
     }),
 
@@ -404,6 +443,13 @@ function createTools(sessionId, userId, hooks = {}) {
   // 不设该变量时行为与改造前逐字节一致（工具照常挂上），所以公网形态零影响。
   if (process.env.WEATHER_ENABLED === '0') {
     delete tools.getWeather
+  }
+
+  // 生图同理：没配 key 就把工具从模型可见集合里摘掉。
+  // 留着它但每次调用都返回"未配置"，模型会反复尝试、白白浪费一轮工具调用，
+  // 用户也会看到"生图失败"卡片却不知道为什么。看不到就不会调，最干净。
+  if (!String(process.env.IMAGE_GEN_API_KEY || '').trim()) {
+    delete tools.generate_image
   }
 
   // ===== 注入当前场景的业务工具 =====

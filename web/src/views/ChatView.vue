@@ -153,8 +153,8 @@
               </div>
             </div>
           </div>
-          <!-- 回答正文：t-chat-content 接收单个 markdown 对象，自动渲染 markdown -->
-          <t-chat-content :content="getMarkdownContent(msg)" :role="msg.role" />
+          <!-- 回答正文：按 part 类型分发渲染（文本走 markdown，图片走占位 + 懒加载） -->
+          <PartRenderer :parts="msg.content" :role="msg.role" :status="msg.status" />
           <!-- SSE 断线提示条：只在「非主动中断」的网络断开消息上出现。
                为什么不自动重发见 markDisconnected() 的注释——只给一个显式「重发」入口，
                点击后复用已有的 onRetry -> resendRun 重放逻辑，由用户决定是否再消耗一轮 token -->
@@ -166,8 +166,21 @@
               重发
             </t-button>
           </div>
-          <!-- 引用来源：AI 调用知识库检索后，展示命中的文档片段，点击展开原文 -->
-          <div v-if="msg.role === 'assistant' && msg.sources?.length" class="sources">
+          <!-- 引用来源：AI 调用知识库检索后，展示命中的文档片段，点击展开原文。
+               生成中只渲染一行摘要，原因在滚动跟随：检索在正文之前完成，来源块先出现，
+               而它挂在正文下方、又有 N 条列表；列表一展开，消息底部就等于"引用列表的底部"，
+               每次 token 触发 scrollToBottom 都把视口钉在引用上，正在生成的正文反被顶到屏幕外。
+               压成一行后消息底部回到正文末尾，滚动跟随才跟得住文字；生成结束再展开完整列表。 -->
+          <div v-if="msg.role === 'assistant' && msg.sources?.length && msg.status === 'streaming'"
+            class="sources sources--pending">
+            <div class="sources__head">
+              <BookmarkIcon class="sources__icon" />
+              <span>引用来源</span>
+              <span class="sources__count">{{ msg.sources.length }}</span>
+              <span class="sources__hint">生成中，完成后可展开原文</span>
+            </div>
+          </div>
+          <div v-else-if="msg.role === 'assistant' && msg.sources?.length" class="sources">
             <div class="sources__head">
               <BookmarkIcon class="sources__icon" />
               <span>引用来源</span>
@@ -305,6 +318,10 @@ import SidePanel from '../components/SidePanel.vue'
 // 登录门：未登录时替代整个主界面
 // 多步骤计划面板：自己订阅 agentState.plan，不接收任何 props
 import PlanPanel from '../components/PlanPanel.vue'
+// 正文渲染：按 content 里的 part 类型分发（文本 / 图片 / 思考 / 兜底），不再是一条 markdown
+import PartRenderer from '../components/PartRenderer.vue'
+import { partsOfEngineMessage, textOfParts, hasRenderablePart, mergeGeneratedImages } from '../utils/parts'
+import type { ViewPart } from '../utils/parts'
 // 鉴权：token 存取、请求头、401 统一处理
 import { currentUser, authHeaders, logout as apiLogout, request } from '../api/auth'
 // 引入文件上传组件类型定义
@@ -491,20 +508,10 @@ function getMsgActions() {
   return ['copy', 'good', 'bad', 'share', 'replay']
 }
 
-// 从消息 content 数组中提取 markdown/text 内容，返回 t-chat-content 可识别的单个对象
-function getMarkdownContent(msg: ChatMessage) {
-  const item = msg.content.find(c => c.type === 'markdown' || c.type === 'text')
-  if (!item) return ''
-  // t-chat-content 接受 string | { type, data }，这里统一返回对象形式
-  return item.type === 'markdown'
-    ? { type: 'markdown' as const, data: item.data }
-    : { type: 'text' as const, data: item.data }
-}
-
-// 从消息 content 数组中提取纯文本字符串，用于复制和分享
+// 从消息 content 数组中提取纯文本字符串，用于复制、导出和回传上下文。
+// 多个文本 part 之间补空行：和渲染层的视觉分段一致，「看到的」就是「复制的」。
 function getMsgText(msg: ChatMessage): string {
-  const item = msg.content.find(c => c.type === 'markdown' || c.type === 'text')
-  return item ? String(item.data) : ''
+  return textOfParts(msg.content)
 }
 
 // ========== 引擎消息模型：messages 是唯一消息真相源 ==========
@@ -532,6 +539,11 @@ type EngineMessage = {
 // 只存“引擎消息里没有、但界面需要”的信息，全部按引擎消息 id / toolCallId 关联
 const sourcesByMessageId = reactive(new Map<string, RagSource[]>())
 const noticesByMessageId = reactive(new Map<string, string[]>())
+// AI 生图产出的图片：来自服务端 image_part 自定义事件。
+// 为什么不写进引擎 messages.content：引擎会在每次事件后按自己的消息模型同步 content，
+// 直接 push 进去会被冲掉；放 sidecar 里由 viewMessages 读出来拼成 part，稳定且刷新可重建。
+type GeneratedImage = { url: string; alt?: string; fileId?: string }
+const generatedImagesByMessageId = reactive(new Map<string, GeneratedImage[]>())
 const collapsedByMessageId = reactive(new Map<string, boolean>())
 const stoppedByMessageId = reactive(new Set<string>())
 const errorByMessageId = reactive(new Map<string, string>())
@@ -761,7 +773,8 @@ function assistantView(
   steps: ToolStep[],
   sources: RagSource[],
   notices: string[],
-  plan?: PlanState
+  plan?: PlanState,
+  parts?: ViewPart[]
 ): ChatMessage {
   const errorMsg = errorByMessageId.get(message.id)
   const streaming = message.status === 'pending' || message.status === 'streaming'
@@ -783,7 +796,8 @@ function assistantView(
     id: message.id,
     engineIndex: index,
     role: 'assistant',
-    content: [{ type: 'markdown', data: textOf(message) }],
+    // 有序 parts：文本段 + 图片段（有图就带上 alt / 尺寸，渲染层才算得出占位框）
+    content: parts ?? partsOfEngineMessage(message.content as EngineContent[]),
     status: streaming ? 'streaming' : 'complete',
     reasonContent: reasonOf(message) || undefined,
     thinkingCollapsed: collapsedByMessageId.get(message.id) ?? false,
@@ -837,7 +851,13 @@ const viewMessages = computed<ChatMessage[]>(() => {
     const steps = toolStepsOf(message, toolData)
     const sources = sourcesByMessageId.get(message.id) || []
     const notices = noticesByMessageId.get(message.id) || []
-    const hasText = Boolean(textOf(message).trim() || reasonOf(message).trim())
+    const parts = partsOfEngineMessage(message.content as EngineContent[])
+    // AI 生图的图片来自 sidecar（不进引擎 content，避免被同步冲掉），这里拼到正文末尾。
+    // parts.ts 的 image 分支认 alt/width/height，签名 URL 直接给 img.src 用。
+    mergeGeneratedImages(parts, generatedImagesByMessageId.get(message.id) || [])
+    // 「有内容」不再等于「有文字」：AI 生图这类只有图片的消息也必须单独成条，
+    // 否则会被当成空回复合并到上一条，图片直接消失
+    const hasText = Boolean(textOf(message).trim() || reasonOf(message).trim() || parts.some(part => part.type === 'image'))
 
     if (!hasText) {
       const mergedSteps = [...pendingSteps, ...steps]
@@ -849,7 +869,7 @@ const viewMessages = computed<ChatMessage[]>(() => {
         pendingNotices = mergedNotices
         continue
       }
-      result.push(assistantView(message, index, mergedSteps, mergedSources, mergedNotices, planOf(mergedSteps)))
+      result.push(assistantView(message, index, mergedSteps, mergedSources, mergedNotices, planOf(mergedSteps), parts))
       flushPending()
       continue
     }
@@ -862,7 +882,8 @@ const viewMessages = computed<ChatMessage[]>(() => {
         mergedSteps,
         mergeSources(pendingSources, sources),
         [...pendingNotices, ...notices],
-        planOf(mergedSteps)
+        planOf(mergedSteps),
+        parts
       )
     )
     flushPending()
@@ -874,7 +895,8 @@ const viewMessages = computed<ChatMessage[]>(() => {
 // 把展示模型写回 pinia，仅用于刷新恢复（刷新后作为 useChat 的 defaultMessages）
 function persistViewSnapshot() {
   chatStore.messageList = viewMessages.value
-    .filter(msg => msg.role !== 'assistant' || getMsgText(msg).trim() || msg.toolSteps?.length || msg.error)
+    // 有图无字的消息也要进快照，否则刷新后图片消失
+    .filter(msg => msg.role !== 'assistant' || hasRenderablePart(msg.content) || msg.toolSteps?.length || msg.error)
     .map(msg => ({
       ...msg,
       content: msg.content.map(item => ({ ...item })),
@@ -931,6 +953,12 @@ function restoreSidecars(list: ChatMessage[]) {
     const id = String(msg.id)
     if (msg.sources?.length) sourcesByMessageId.set(id, msg.sources.map(item => ({ ...item })))
     if (msg.notices?.length) noticesByMessageId.set(id, [...msg.notices])
+    // 生图快照：persistViewSnapshot 把 image part 存进了 content，刷新后从那里还原到 sidecar。
+    // 不去重也没关系——viewMessages 拼 parts 时按 url 判重（见该文件 parts 构造处）
+    const savedImages = (msg.content || [])
+      .filter(part => part.type === 'image' && typeof part.data === 'string' && (part.data as string).startsWith('/api/chat-images/'))
+      .map(part => ({ url: (part as { data: string }).data, alt: (part as { alt?: string }).alt }))
+    if (savedImages.length) generatedImagesByMessageId.set(id, savedImages)
     if (msg.thinkingCollapsed !== undefined) collapsedByMessageId.set(id, Boolean(msg.thinkingCollapsed))
     if (msg.stopped) stoppedByMessageId.add(id)
     if (msg.errorMsg) errorByMessageId.set(id, msg.errorMsg)
@@ -946,6 +974,7 @@ function restoreSidecars(list: ChatMessage[]) {
 function clearSidecars() {
   sourcesByMessageId.clear()
   noticesByMessageId.clear()
+  generatedImagesByMessageId.clear()
   collapsedByMessageId.clear()
   stoppedByMessageId.clear()
   errorByMessageId.clear()
@@ -1145,6 +1174,10 @@ function setupScrollWatcher() {
     viewMessages,
     async () => {
       await nextTick()
+      // 只在「还有消息在流式生成」时跟随。
+      // 生成结束那一刻引用列表会从一行摘要展开成完整列表，此时再 scrollToBottom 会把视口
+      // 从用户正在读的正文拽到引用区——该跟随的时候跟随，读完别动它。
+      if (!viewMessages.value.some(msg => msg.status === 'streaming')) return
       chatListRef.value?.scrollToBottom()
     },
     { deep: true } // 深度监听，消息内部 content 变化也能触发
@@ -1429,6 +1462,17 @@ function setupAgentEvents() {
         } else if (raw.name === 'tool_progress' && value.toolCallId) {
           // 阶段播报：覆盖写即可——同一调用只会有"查询中 → 重试中"两段，后者语义更新
           toolProgressById.set(value.toolCallId, value.message || '')
+        } else if (raw.name === 'image_part' && value.url && id) {
+          // AI 生图：图片落盘后的本地签名 URL，按 messageId 挂到 sidecar。
+          // fileId 去重：同一张图可能因为重试被推两次，按 fileId 判重避免显示两张。
+          const list = generatedImagesByMessageId.get(id) || []
+          if (!list.some(img => img.fileId === value.fileId)) {
+            generatedImagesByMessageId.set(id, [...list, {
+              url: String(value.url),
+              alt: value.alt ? String(value.alt) : undefined,
+              fileId: value.fileId ? String(value.fileId) : undefined
+            }])
+          }
         }
         return
       }
@@ -2822,6 +2866,17 @@ onUnmounted(() => { teardownAgentEvents(); setAuthResetHandler(null) })
   border-radius: var(--td-radius-medium);
   background: var(--td-bg-color-container);
   overflow: hidden;
+}
+
+/* 生成中的一行摘要：去掉分隔线，别让它看起来像个只有表头的空列表 */
+.sources--pending .sources__head {
+  border-bottom: none;
+}
+
+.sources__hint {
+  margin-left: var(--td-comp-margin-s);
+  font-weight: 400;
+  color: var(--td-text-color-placeholder);
 }
 
 .sources__head {

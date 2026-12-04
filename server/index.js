@@ -45,7 +45,8 @@ assertProductionConfig()
 attachSecurity(app)
 attachRequestContext(app)
 app.use(resolveTenant) // 多租户：必须在 /api/auth 与 requireAuth 之前——登录和鉴权都要在正确的库里查用户
-app.use(express.json())
+// AG-UI 对话消息会带完整 history，容易超过默认 100KB——放宽到 500KB 够用
+app.use(express.json({ limit: '500kb' }))
 app.use(httpLog) // 挂在请求上下文之后：每行访问日志自动带 requestId
 
 // 公开端点：登录页要品牌、探针要健康、<img src> 发不出 Authorization 头

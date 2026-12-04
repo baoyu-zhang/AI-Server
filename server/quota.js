@@ -24,7 +24,7 @@ const db = require('./db')
 const tenant = require('./tenant')
 
 /** 全局默认每日上限（token 数），0 = 不限制 */
-const GLOBAL_DAILY_LIMIT = Math.max(0, Number(process.env.DAILY_TOKEN_LIMIT ?? 500000))
+const GLOBAL_DAILY_LIMIT = Math.max(0, Number(process.env.DAILY_TOKEN_LIMIT ?? 5000000))
 
 /** 当天零点（本地时区）的时间戳：所有"今日用量"查询都用它做下界 */
 function startOfToday() {

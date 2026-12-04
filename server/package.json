@@ -13,7 +13,7 @@
     "logs:ls": "bash ../scripts/logs.sh ls",
     "db": "node ../scripts/db.mjs",
     "backup": "node backup.js",
-    "test": "node test-scenario-registry.cjs && node test-contract-review.cjs && node test-order-review.cjs && node test-recruitment-batch.cjs && node test-recruitment-compare.cjs && node test-async-context.cjs && node test-model-provider.cjs && node test-weather.cjs && node test-memory.cjs && node test-vector-index-concurrency.cjs && node test-restore-boundary.cjs && node test-isolation-regression.cjs && node test-module-deps.cjs && node test-p1-fixes.cjs && node test-context-trim.cjs && node test-event-bus.cjs && node test-pagination.cjs && node test-jobseeker.cjs && vitest run",
+    "test": "node test-scenario-registry.cjs && node test-contract-review.cjs && node test-order-review.cjs && node test-recruitment-batch.cjs && node test-recruitment-compare.cjs && node test-async-context.cjs && node test-model-provider.cjs && node test-weather.cjs && node test-memory.cjs && node test-vector-index-concurrency.cjs && node test-restore-boundary.cjs && node test-isolation-regression.cjs && node test-module-deps.cjs && node test-p1-fixes.cjs && node test-context-trim.cjs && node test-event-bus.cjs && node test-pagination.cjs && node test-jobseeker.cjs && node test-image-gen.cjs && vitest run",
     "test:unit": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:agui": "node test-agui-protocol.mjs",
