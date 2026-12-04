@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>简历初筛 · 人工独立盲测</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;background:#f5f6f8;color:#1f2329;line-height:1.6;font-size:14px}
+.wrap{max-width:1080px;margin:0 auto;padding:20px}
+h1{font-size:20px;font-weight:600;margin-bottom:4px}
+h2{font-size:16px;font-weight:600;margin:0 0 8px}
+.sub{color:#646a73;font-size:13px;margin-bottom:16px}
+.card{background:#fff;border:1px solid #e5e6eb;border-radius:10px;padding:18px;margin-bottom:16px}
+.jd{white-space:pre-wrap;background:#f7f8fa;border:1px solid #e5e6eb;border-radius:6px;padding:14px;font-size:13px;line-height:1.75}
+.jd-toggle{cursor:pointer;color:#1456f0;font-size:13px;background:none;border:none;padding:0}
+.bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.progress{flex:1;min-width:160px;height:8px;background:#e5e6eb;border-radius:4px;overflow:hidden}
+.progress>i{display:block;height:100%;background:#1456f0;width:0;transition:width .2s}
+.btn{border:1px solid #dee0e3;background:#fff;border-radius:6px;padding:8px 14px;cursor:pointer;font-size:13px;color:#1f2329}
+.btn:hover{border-color:#1456f0;color:#1456f0}
+.btn-primary{background:#1456f0;color:#fff;border-color:#1456f0}
+.btn-primary:hover{background:#0f47cc;color:#fff}
+.row{display:flex;gap:16px;align-items:flex-start}
+.left{width:220px;flex-shrink:0}
+.right{flex:1;min-width:0}
+.cand{padding:12px;border:1px solid #e5e6eb;border-radius:6px;margin-bottom:8px;cursor:pointer;background:#fff}
+.cand:hover{border-color:#1456f0}
+.cand.done{background:#f0f7ff;border-color:#1456f0}
+.cand .nm{font-weight:600}
+.cand .meta{color:#646a73;font-size:12px;margin-top:2px}
+.cand .tag{float:right;font-size:12px;padding:1px 7px;border-radius:10px}
+.tag-a{background:#e8f7ee;color:#1a7f37}.tag-h{background:#fff4e0;color:#a85c00}.tag-r{background:#fdecec;color:#c0392b}
+.resume{white-space:pre-wrap;background:#fafbfc;border:1px solid #e5e6eb;border-radius:6px;padding:14px;font-size:13px;line-height:1.8;max-height:520px;overflow:auto}
+.info{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:12px}
+.info>div{background:#f7f8fa;border-radius:6px;padding:8px 10px}
+.info .k{font-size:12px;color:#646a73}
+.info .v{font-size:13px;font-weight:500;margin-top:2px}
+.verdict{display:flex;gap:8px;margin:14px 0}
+.verdict button{flex:1;padding:10px;font-size:14px;font-weight:500}
+.verdict .a.sel{background:#e8f7ee;border-color:#1a7f37;color:#1a7f37}
+.verdict .h.sel{background:#fff4e0;border-color:#a85c00;color:#a85c00}
+.verdict .r.sel{background:#fdecec;border-color:#c0392b;color:#c0392b}
+textarea{width:100%;min-height:72px;border:1px solid #dee0e3;border-radius:6px;padding:10px;font-family:inherit;font-size:13px;resize:vertical}
+.hint{color:#8f959e;font-size:12px;margin-top:6px}
+.hidden{display:none}
+.empty{padding:40px;text-align:center;color:#8f959e}
+.export{position:sticky;bottom:0;background:#fff;border-top:1px solid #e5e6eb;padding:12px 0;margin-top:16px;display:flex;justify-content:space-between;align-items:center}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>简历初筛 · 人工独立盲测</h1>
+  <div class="sub">阶段一：不借助任何 AI 辅助，仅依据岗位要求与简历原文做判断。判断结果保存在本机浏览器，不会上传。</div>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+      <h2>岗位要求 · <span id="jobTitle"></span></h2>
+      <button class="jd-toggle" id="jdToggle">收起</button>
+    </div>
+    <div class="jd" id="jdBox"></div>
+  </div>
+
+  <div class="bar">
+    <span>进度 <b id="doneCount">0</b> / 30</span>
+    <div class="progress"><i id="progressBar"></i></div>
+    <button class="btn" id="resetBtn">清空重做</button>
+    <button class="btn btn-primary" id="exportBtn">导出结果 CSV</button>
+  </div>
+
+  <div class="row">
+    <div class="card left">
+      <h2>候选人</h2>
+      <div id="candList"></div>
+    </div>
+    <div class="card right" id="detailBox">
+      <div class="empty">从左侧选一位候选人开始</div>
+    </div>
+  </div>
+
+  <div class="export">
+    <span class="hint" id="saveHint">判断自动保存在本机浏览器</span>
+    <span class="hint">全部完成后点「导出结果 CSV」交给主持人</span>
+  </div>
+</div>
+
+<script>
+const DATA = {"job":{"id":"PILOT-JAVA-001","title":"Java 后端开发工程师（3-5 年）","jd":"岗位：Java 后端开发工程师（3-5 年）\n\n硬性要求：\n1. 本科及以上学历，计算机相关专业；\n2. 3 年以上 Java 后端开发经验，扎实掌握 Java 基础与并发编程；\n3. 熟练使用 Spring Boot 或 Spring Cloud，理解分层架构与 REST 设计；\n4. 熟悉 MySQL，掌握索引、事务与常见性能优化。\n\n加分项：Redis、消息队列、微服务治理、Docker、高并发场景经验；有支付 / 订单 / 履约类业务经验优先；有可量化的性能或稳定性优化成果。\n\n职责：负责服务端接口与数据模型设计，参与系统性能优化与稳定性建设，与前端共建流式事件协议。"},"candidates":[{"id":"P-001","name":"张磊","years":5,"education":"本科 · 计算机科学与技术","skills":["Java","Spring Boot","MySQL","Redis","微服务","RocketMQ"],"resume":"张磊，5 年 Java 后端经验，本科计算机科学与技术。\n2021-至今 某电商公司 高级 Java 工程师：\n- 负责订单中心重构，基于 Spring Boot + Spring Cloud 拆分 6 个微服务，峰值 QPS 从 800 提升至 3000；\n- 用 Redis 做热点缓存与分布式锁，MySQL 分库分表解决千万级订单查询慢问题；\n- 接入 RocketMQ 做异步履约，消息堆积从小时级降到分钟级；\n- 主导 JVM 调优，GC 停顿从 800ms 降到 120ms。\n熟悉并发编程、事务隔离级别、索引优化。CET-6。"},{"id":"P-002","name":"王静","years":4,"education":"本科 · 软件工程","skills":["Java","Spring Cloud","Docker","Kubernetes","MySQL","Kafka"],"resume":"王静，4 年 Java 后端经验，本科软件工程。\n2022-至今 某金融科技公司 Java 工程师：\n- 参与支付网关开发，使用 Spring Cloud 搭建服务治理体系，负责鉴权与限流模块；\n- 用 Docker + Kubernetes 完成容器化部署，发布耗时从 20 分钟降到 3 分钟；\n- Kafka 处理交易流水对账，日处理 200 万笔；\n- MySQL 慢查询治理，通过索引优化把核心接口 P99 从 1.2s 降到 200ms。\n熟悉 Java 并发包、分布式事务。"},{"id":"P-003","name":"李伟","years":6,"education":"硕士 · 计算机科学与技术","skills":["Java","分布式","RocketMQ","MySQL","Elasticsearch","Spring Boot"],"resume":"李伟，6 年 Java 后端经验，硕士计算机。\n2019-至今 某云服务公司 后端技术专家：\n- 负责分布式任务调度平台，基于 Spring Boot 自研分片与故障转移；\n- RocketMQ 削峰填谷支撑大促流量；\n- MySQL 分库分表 + Elasticsearch 做多条件检索；\n- 带 4 人小组，做过代码评审与技术分享。\n期望岗位：技术负责人 / 架构师方向。"},{"id":"P-004","name":"陈涛","years":3,"education":"本科 · 计算机科学与技术","skills":["Java","Spring Boot","MyBatis","MySQL","Redis"],"resume":"陈涛，3 年 Java 后端经验，本科计算机。\n2023-至今 某 SaaS 公司 Java 开发工程师：\n- 负责客户管理模块的接口开发，Spring Boot + MyBatis；\n- 用 Redis 做会话缓存，MySQL 索引优化；\n- 参与过一次数据库迁移，负责数据校验脚本。\n基础扎实，项目规模中等，主动学习意愿强。"},{"id":"P-005","name":"赵敏","years":4,"education":"本科 · 软件工程","skills":["Java","Spring Boot","Redis","Elasticsearch","MySQL"],"resume":"赵敏，4 年 Java 后端经验，本科软件工程。\n2022-至今 某企业服务公司 Java 工程师：\n- 负责 B 端 SaaS 的权限与报表模块，Spring Boot + MyBatis；\n- 用 Elasticsearch 实现多维度报表检索，查询耗时下降 60%；\n- Redis 缓存字典与配置，QPS 支撑提升 2 倍。\n熟悉 MySQL 事务与索引设计，有单元测试习惯。"},{"id":"P-006","name":"刘洋","years":5,"education":"本科 · 计算机科学与技术","skills":["Java","JVM","并发编程","Spring Boot","MySQL","Netty"],"resume":"刘洋，5 年 Java 后端经验，本科计算机。\n2021-至今 某移动互联网公司 高级 Java 工程师：\n- 负责消息推送服务，基于 Netty 实现长连接，单机支撑 10 万连接；\n- JVM 调优与内存泄漏排查，Full GC 从每天 30 次降到 1 次；\n- 用线程池与 CompletableFuture 改造批量接口，耗时下降 70%；\n- 熟悉 MySQL 索引与锁机制。"},{"id":"P-007","name":"孙浩","years":4,"education":"大专 · 计算机应用技术","skills":["Java","Spring Boot","MySQL","Redis"],"resume":"孙浩，4 年 Java 开发经验，大专计算机应用技术。\n2022-至今 某软件外包公司 Java 开发：\n- 参与多个客户项目的后端开发，Spring Boot + MySQL；\n- 独立完成过两个小型管理系统；\n- 自学 Redis 缓存并在项目中落地；\n- 技术基础扎实，实际编码能力强，学历是通过成人教育提升至大专。"},{"id":"P-008","name":"周倩","years":4,"education":"本科 · 信息管理与信息系统","skills":["Java","Spring Boot","MyBatis","MySQL"],"resume":"周倩，4 年 Java 后端经验，本科信息管理。\n2022-至今 某传统企业信息部 Java 开发：\n- 负责内部 OA 系统后端维护与二次开发；\n- 用 Spring Boot 改造老旧 SSH 项目；\n- MySQL 日常查询与简单索引优化；\n- 工作内容以需求实现为主，技术深度一般。"},{"id":"P-009","name":"吴强","years":3,"education":"本科 · 机械设计制造","skills":["Java","Spring Boot","MySQL"],"resume":"吴强，3 年开发经验，本科机械专业，自学转行 Java。\n2023-至今 某创业公司 Java 开发：\n- 从测试岗位转开发，1 年半 Java 后端经验；\n- 用 Spring Boot 做过内部工具系统；\n- 学习能力强， GitHub 有个人项目。\n说明：3 年工作经验中含 1.5 年测试岗。"},{"id":"P-010","name":"郑爽","years":4,"education":"本科 · 计算机科学与技术","skills":["Java","Spring Boot","MySQL","Redis"],"resume":"郑爽，4 年 Java 后端经验，本科计算机。\n2022-至今 某科技公司 Java 工程师：\n- 负责业务系统开发，使用 Spring Boot、MySQL、Redis；\n- 参与多个项目，完成分配的开发任务；\n- 熟悉常用开发框架，具备良好的编码习惯。\n（简历未列出具体项目名称、职责边界或成果数据）"},{"id":"P-011","name":"冯磊","years":5,"education":"本科 · 计算机科学与技术","skills":["Java","SSH","SSM","Oracle","JSP"],"resume":"冯磊，5 年 Java 开发经验，本科计算机。\n2019-2024 某传统行业公司 Java 工程师：\n- 长期维护 SSM 框架的老系统；\n- Oracle 数据库开发，存储过程编写；\n- JSP 页面与后端联调；\n- 2024 年离职至今在自学 Spring Boot 与微服务。"},{"id":"P-012","name":"许婷","years":3,"education":"本科 · 软件工程","skills":["Java","Spring Boot","MySQL","Redis"],"resume":"许婷，3 年 Java 后端经验，本科软件工程。\n2023.01-2023.06 A 公司 Java 实习；\n2023.07-2023.12 B 公司 Java 开发；\n2024.01-2024.08 C 公司 Java 开发；\n2024.09-至今 D 公司 Java 开发。\n每段经历主要做接口开发，参与过 Redis 缓存改造。"},{"id":"P-013","name":"何军","years":4,"education":"本科 · 计算机科学与技术","skills":["Java","Spring Boot","MySQL","RabbitMQ"],"resume":"何军，4 年 Java 后端经验，本科计算机。\n2020-2023 某物流公司 Java 工程师，负责运单系统接口开发，Spring Boot + MySQL，RabbitMQ 做异步通知。\n2023.06-2024.06 空窗期，家庭原因休整。\n2024.07-至今 某企业公司 Java 开发，参与供应链模块。"},{"id":"P-014","name":"罗雪","years":4,"education":"本科 · 计算机科学与技术","skills":["Java","Python","Spring Boot","Django","MySQL"],"resume":"罗雪，4 年后端开发经验，本科计算机。\n2022-至今 某数据公司后端工程师：\n- 主要用 Python + Django 做数据接口，占工作量 70%；\n- Java + Spring Boot 参与过一个内部服务，占 30%；\n- MySQL 日常使用。\nJava 实际项目经验约 1 年。"},{"id":"P-015","name":"高翔","years":4,"education":"本科 · 计算机科学与技术","skills":["Java","Spring Boot","Spring Cloud","Kubernetes","Docker","Kafka","Redis","Elasticsearch","Flink"],"resume":"高翔，4 年 Java 后端经验，本科计算机。\n2022-至今 某互联网公司 Java 工程师：\n- 参与公司微服务体系建设，协助完成 Spring Cloud 迁移；\n- 参与容器化改造项目，配合运维完成 Docker 镜像制作；\n- 参与实时数仓项目，协助接入 Kafka 与 Flink；\n- 日常负责部分接口开发与文档编写。\n技能列表：Java、Spring Boot、Spring Cloud、Kubernetes、Docker、Kafka、Redis、Elasticsearch、Flink。"},{"id":"P-016","name":"梁颖","years":5,"education":"本科 · 软件工程","skills":["Java","Spring Boot","MySQL","团队管理"],"resume":"梁颖，5 年经验，本科软件工程。\n2019-2022 某科技公司 Java 开发，负责订单模块开发，Spring Boot + MySQL。\n2022-至今 同一公司 技术组长，主要做任务分配、进度跟踪、跨部门沟通，偶尔 code review，近两年未直接编码。\n希望回归一线开发岗位。"},{"id":"P-017","name":"宋超","years":3,"education":"本科 · 计算机科学与技术","skills":["Java","Spring Boot","MySQL","SSM"],"resume":"宋超，3 年 Java 开发经验，本科计算机。\n2024 年毕业于某职业技术学院（本科在读期间参加培训）。\n2024-至今 某培训机构合作企业 Java 开发：\n- 完成培训项目：图书管理系统、在线商城（均为教学案例）；\n- 参与过一个真实客户的小型后台维护。\n项目经验以培训案例为主。"},{"id":"P-018","name":"谢梅","years":4,"education":"本科 · 计算机科学与技术","skills":["Java","Spring Boot","Vue","React","JavaScript"],"resume":"谢梅，4 年前后端经验，本科计算机。\n2022-至今 某互联网公司 前端工程师：\n- 主要用 Vue3 + TypeScript 开发后台管理系统；\n- 用 React 做过活动页；\n- 了解 Java 和 Spring Boot，写过简单 Demo 和接口联调。\n期望转型后端岗位。"},{"id":"P-019","name":"唐辉","years":6,"education":"本科 · 计算机科学与技术","skills":["Java","Spring Boot","MySQL","Redis"],"resume":"唐辉，6 年 Java 后端经验，本科计算机。\n2019-至今 某企业 Java 工程师：\n- 负责公司业务系统的开发工作；\n- 参与需求评审、方案设计、编码实现、测试上线；\n- 负责所开发模块的问题排查与修复；\n- 配合团队完成项目交付。"},{"id":"P-020","name":"韩璐","years":3,"education":"本科 · 软件工程","skills":["Java","Spring Boot","MySQL","Redis","Kafka"],"resume":"韩璐，3 年 Java 后端经验，本科软件工程。\n2023-至今 某创业公司 Java 工程师：\n- 主导亿级流量高并发系统架构设计与落地；\n- 负责核心交易链路，支撑双十一大促；\n- 从零搭建微服务中台，服务 30+ 业务线；\n- 带领 10 人团队完成技术攻坚。\n（未列出公司规模、具体技术方案、量化数据或可验证细节）"},{"id":"P-021","name":"曹阳","years":4,"education":"本科 · 计算机科学与技术","skills":["Java","Spring Boot","MySQL","Redis"],"resume":"曹阳，男，32 岁，已婚已育，本科计算机。\n2022-至今 某科技公司 Java 工程师：\n- 负责用户中心接口开发，Spring Boot + MySQL；\n- Redis 缓存改造，接口响应时间下降 40%；\n- 熟悉并发编程与事务。\n期望长期稳定发展，能接受适度加班。"},{"id":"P-022","name":"彭飞","years":4,"education":"本科 · 计算机科学与技术","skills":["Java","Spring Boot","MySQL"],"resume":"彭飞，4 年工作经验，本科计算机。\n2020-2021 A 公司 Java 开发；\n2022-2023 B 公司 运营专员；\n2023-2024 C 公司 Java 开发；\n2024-至今 D 公司 Java 开发。\n中间转岗过运营，后回归技术岗，Java 实际经验约 3 年。"},{"id":"P-023","name":"蒋雯","years":1,"education":"本科 · 软件工程","skills":["Java","Spring Boot","MySQL"],"resume":"蒋雯，1 年 Java 开发经验，本科软件工程，应届毕业生。\n2025-至今 某创业公司 Java 实习/初级开发：\n- 在导师指导下完成简单接口开发；\n- 学习 Spring Boot 与 MySQL 基础。\n基础扎实，学习能力强。"},{"id":"P-024","name":"段宇","years":7,"education":"本科 · 计算机科学与技术","skills":["React","TypeScript","Vue3","Node.js","Vite"],"resume":"段宇，7 年前端开发经验，本科计算机。\n2019-至今 某互联网公司 资深前端工程师：\n- 主导设计系统建设，服务 20+ 业务线；\n- React + TypeScript 大型 SPA 架构；\n- 前端性能优化，首屏时间下降 50%；\n- 用 Node.js 写过 BFF 层。\n无 Java 后端开发经验。"},{"id":"P-025","name":"袁媛","years":2,"education":"大专 · 会计电算化","skills":["Java","MySQL"],"resume":"袁媛，2 年会计工作经验，大专会计电算化。\n2024 年参加 Java 培训 3 个月，学习 Spring Boot、MySQL 基础。\n自己做过一个个人博客项目。\n希望转行 Java 开发，从初级岗位做起。"},{"id":"P-026","name":"邓健","years":4,"education":"本科 · 工商管理","skills":["产品经理","PRD","Java 基础"],"resume":"邓健，4 年产品经理经验，本科工商管理。\n2022-至今 某互联网公司产品经理：\n- 负责 B 端产品规划，撰写 PRD；\n- 与技术团队沟通需求，懂一些 Java 基础，能看到懂后端代码逻辑；\n- 写过简单的 Java Demo 用于验证想法。\n希望转型技术岗。"},{"id":"P-027","name":"傅强","years":9,"education":"本科 · 计算机科学与技术","skills":["Java","架构设计","微服务","Kubernetes","MySQL"],"resume":"傅强，9 年 Java 后端经验，本科计算机。\n2017-至今 某大型互联网公司 资深架构师：\n- 主导电商中台架构设计，支撑日均千万订单；\n- 带领 15 人架构团队；\n- 制定公司技术规范与微服务治理标准。\n期望薪资：60-70K，只考虑架构师 / 技术专家岗位。"},{"id":"P-028","name":"董洁","years":0,"education":"硕士 · 计算机科学与技术","skills":["Java","Python","机器学习"],"resume":"董洁，应届毕业生，硕士计算机。\n在校研究方向为机器学习，主要用 Python。\nJava 课程项目：课程表管理系统（教学项目）。\n实习经历：某研究院算法实习 3 个月。\n无 Java 商业项目经验。"},{"id":"P-029","name":"程刚","years":5,"education":"本科 · 软件工程","skills":["C#",".NET","SQL Server","WPF"],"resume":"程刚，5 年后端开发经验，本科软件工程。\n2019-至今 某制造企业 IT 部 .NET 开发工程师：\n- 用 C# + .NET 开发 ERP 二次开发模块；\n- SQL Server 数据库设计与存储过程；\n- WPF 桌面程序维护。\n无 Java 开发经验，希望转型但尚无实践。"},{"id":"P-030","name":"苏晴","years":3,"education":"本科 · 计算机科学与技术","skills":["Java","Spring Boot"],"resume":"苏晴，3 年经验，本科计算机。\nJava、Spring Boot、MySQL。"}]};
+const KEY = 'blind-screen-v1';
+let state = JSON.parse(localStorage.getItem(KEY) || '{}');
+let current = null;
+let jdOpen = true;
+
+document.getElementById('jobTitle').textContent = DATA.job.title;
+document.getElementById('jdBox').textContent = DATA.job.jd;
+
+function save(){ localStorage.setItem(KEY, JSON.stringify(state)); document.getElementById('saveHint').textContent='已保存 ' + new Date().toLocaleTimeString('zh-CN'); }
+function verdictTag(v){ return v==='advance'?'<span class="tag tag-a">进面试</span>':v==='hold'?'<span class="tag tag-h">待定</span>':v==='reject'?'<span class="tag tag-r">淘汰</span>':''; }
+function renderList(){
+  document.getElementById('candList').innerHTML = DATA.candidates.map(c=>{
+    const s=state[c.id];
+    return '<div class="cand '+(s?'done':'')+'" data-id="'+c.id+'"><span class="nm">'+c.name+'</span>'+verdictTag(s?.verdict)+'<div class="meta">'+c.id+' · '+c.years+' 年 · '+c.education+'</div></div>';
+  }).join('');
+  const n=Object.values(state).filter(s=>s.verdict).length;
+  document.getElementById('doneCount').textContent=n;
+  document.getElementById('progressBar').style.width=(n/DATA.candidates.length*100)+'%';
+}
+function renderDetail(){
+  const c=DATA.candidates.find(x=>x.id===current);
+  if(!c) return;
+  const s=state[c.id]||{};
+  document.getElementById('detailBox').innerHTML=
+    '<h2>'+c.name+' · '+c.id+'</h2>'+
+    '<div class="info"><div><div class="k">工作年限</div><div class="v">'+c.years+' 年</div></div>'+
+    '<div><div class="k">学历</div><div class="v">'+c.education+'</div></div>'+
+    '<div><div class="k">技能标签</div><div class="v">'+c.skills.join('、')+'</div></div></div>'+
+    '<div class="resume">'+c.resume+'</div>'+
+    '<div class="verdict">'+
+      '<button class="a '+(s.verdict==='advance'?'sel':'')+'" data-v="advance">进面试</button>'+
+      '<button class="h '+(s.verdict==='hold'?'sel':'')+'" data-v="hold">待定</button>'+
+      '<button class="r '+(s.verdict==='reject'?'sel':'')+'" data-v="reject">淘汰</button>'+
+    '</div>'+
+    '<textarea id="reasonBox" placeholder="一句话理由（必填）">'+ (s.reason||'') +'</textarea>'+
+    '<div class="hint">只依据岗位要求和简历原文判断；不确定的选「待定」并写明疑点。</div>';
+}
+document.getElementById('candList').addEventListener('click',e=>{
+  const el=e.target.closest('.cand'); if(!el) return;
+  if(current && document.getElementById('reasonBox') && (state[current]?.reason||'')!==document.getElementById('reasonBox').value){ state[current]=state[current]||{}; state[current].reason=document.getElementById('reasonBox').value; save(); }
+  current=el.dataset.id; renderDetail(); renderList();
+});
+document.getElementById('detailBox').addEventListener('click',e=>{
+  const b=e.target.closest('[data-v]'); if(!b) return;
+  if(!current) return;
+  const reason=document.getElementById('reasonBox')?.value.trim();
+  if(!reason){ alert('请填一句话理由再选判定'); return; }
+  state[current]={verdict:b.dataset.v,reason,at:Date.now()};
+  save(); renderDetail(); renderList();
+});
+document.getElementById('detailBox').addEventListener('input',e=>{
+  if(e.target.id==='reasonBox' && current){ state[current]=state[current]||{}; state[current].reason=e.target.value; save(); }
+});
+document.getElementById('jdToggle').addEventListener('click',e=>{
+  jdOpen=!jdOpen; document.getElementById('jdBox').classList.toggle('hidden',!jdOpen); e.target.textContent=jdOpen?'收起':'展开';
+});
+document.getElementById('resetBtn').addEventListener('click',()=>{
+  if(!confirm('清空全部人工判断？此操作不可撤销。')) return;
+  state={}; current=null; save(); renderList(); document.getElementById('detailBox').innerHTML='<div class="empty">从左侧选一位候选人开始</div>';
+});
+document.getElementById('exportBtn').addEventListener('click',()=>{
+  const miss=DATA.candidates.filter(c=>!state[c.id]?.verdict);
+  if(miss.length){ alert('还有 '+miss.length+' 人未判定：'+miss.slice(0,5).map(c=>c.name).join('、')+(miss.length>5?'…':'')); return; }
+  const cell=v=>'"'+String(v??'').replace(/"/g,'""')+'"';
+  const lines=['候选人ID,姓名,人工判定,理由,判定时点'];
+  DATA.candidates.forEach(c=>{ const s=state[c.id]; lines.push([c.id,c.name,s.verdict,s.reason,new Date(s.at||Date.now()).toLocaleString('zh-CN')].map(cell).join(',')); });
+  const blob=new Blob(['\ufeff'+lines.join('\n')],{type:'text/csv;charset=utf-8'});
+  const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='人工盲测结果.csv'; a.click();
+  URL.revokeObjectURL(a.href);
+});
+renderList();
+</script>
+</body>
+</html>
